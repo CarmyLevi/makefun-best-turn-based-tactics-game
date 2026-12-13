@@ -1,12 +1,14 @@
 // Battle rules for Ember Banner: Dijkstra movement over terrain costs,
 // attack ranges, the damage forecast the player confirms against (weather,
-// support and bonds included, nothing hidden), combat resolution with
-// counters and follow-up strikes, the warlord's second wind, and XP/level
-// growth. Pure functions over plain unit objects, so the node tests
-// exercise the exact code the browser runs.
+// support, bonds, tier-2 skills, ballistae and night fog-of-war included,
+// nothing hidden), combat resolution with counters and follow-up strikes,
+// terrain destruction for siege walls and bridges, the warlord's second
+// wind, and XP/level growth with promotion readiness. Pure functions over
+// plain unit objects, so the node tests exercise the exact code the
+// browser runs.
 
-import { MAP_W, MAP_H, terrainAt, moveCost, WEATHER } from './maps.js';
-import { classOf, weaponOf, triangleBonus, effectivenessBonus, isMagicWeapon, bondPartner, bondKey, bondRank } from './classes.js';
+import { MAP_W, MAP_H, terrainAt, terrainChar, moveCost, WEATHER, breakableAt, setTerrainChar, BREAKABLE_KINDS, isBallistaTile } from './maps.js';
+import { classOf, weaponOf, triangleBonus, effectivenessBonus, isMagicWeapon, bondPartner, bondKey, bondRank, baseClassOf, isTier2, siegeBonus, TIER2_CRIT, PROMO_LEVEL } from './classes.js';
 import { rollPercent } from './rng.js';
 
 export const key = (x, y) => `${x},${y}`;
@@ -56,16 +58,57 @@ export function reachableTiles(map, units, unit) {
   return best;
 }
 
-export function attackRangeOf(unit) {
+// Fog-of-war visibility: on a fogOfWar map a side sees tiles within
+// sight radius of its living units (tier-2 heroes see one tile farther).
+// Unseen foes cannot be targeted — the forecast says so plainly — and
+// ambushers hold still until a hero blunders close (see ai.js).
+export function sightRadiusOf(map, unit) {
+  const base = (map && map.sight) || 3;
+  return base + (isTier2(unit) ? 1 : 0);
+}
+
+export function visibleTiles(map, units, side) {
+  const set = new Set();
+  if (!map || !map.fogOfWar) {
+    for (let y = 0; y < MAP_H; y += 1) for (let x = 0; x < MAP_W; x += 1) set.add(key(x, y));
+    return set;
+  }
+  for (const unit of units) {
+    if (!unit.alive || unit.side !== side) continue;
+    const r = sightRadiusOf(map, unit);
+    for (let ty = Math.max(0, unit.y - r); ty <= Math.min(MAP_H - 1, unit.y + r); ty += 1) {
+      for (let tx = Math.max(0, unit.x - r); tx <= Math.min(MAP_W - 1, unit.x + r); tx += 1) {
+        if (Math.abs(tx - unit.x) + Math.abs(ty - unit.y) <= r) set.add(key(tx, ty));
+      }
+    }
+  }
+  return set;
+}
+
+export function isVisibleTo(map, units, side, x, y) {
+  if (!map || !map.fogOfWar) return true;
+  return visibleTiles(map, units, side).has(key(x, y));
+}
+
+// A unit crewing a ballista tile fires the engine instead of its own
+// weapon: range 3-5. Long Volley reaches 3, Deadeye reaches 4.
+export function onBallista(map, unit, x = unit.x, y = unit.y) {
+  return Boolean(map && isBallistaTile(map, x, y) && classOf(unit).weapon !== 'staff');
+}
+
+export function attackRangeOf(unit, map = null, x = unit.x, y = unit.y) {
   const cls = classOf(unit);
+  if (onBallista(map, unit, x, y)) return { min: 3, max: 5, ballista: true };
   let max = cls.maxRange;
-  if (unit.cls === 'archer' && unit.skillArmed) max = 3;
-  return { min: cls.minRange, max };
+  const skillId = cls.skill.id;
+  if (unit.skillArmed && skillId === 'volley') max = 3;
+  if (unit.skillArmed && skillId === 'deadeye') max = 4;
+  return { min: cls.minRange, max, ballista: false };
 }
 
 // Tiles this unit could strike from a given position: the red overlay.
-export function attackTilesFrom(unit, x, y) {
-  const { min, max } = attackRangeOf(unit);
+export function attackTilesFrom(unit, x, y, map = null) {
+  const { min, max } = attackRangeOf(unit, map, x, y);
   const tiles = [];
   for (let ty = Math.max(0, y - max); ty <= Math.min(MAP_H - 1, y + max); ty += 1) {
     for (let tx = Math.max(0, x - max); tx <= Math.min(MAP_W - 1, x + max); tx += 1) {
@@ -83,14 +126,14 @@ export function threatTiles(map, units, unit) {
   const set = new Set();
   for (const entry of reach.values()) {
     const end = entry.path[entry.path.length - 1];
-    for (const t of attackTilesFrom(unit, end.x, end.y)) set.add(key(t.x, t.y));
+    for (const t of attackTilesFrom(unit, end.x, end.y, map)) set.add(key(t.x, t.y));
   }
   return set;
 }
 
-export function canAttackFrom(unit, x, y, target) {
+export function canAttackFrom(unit, x, y, target, map = null) {
   const d = Math.abs(target.x - x) + Math.abs(target.y - y);
-  const { min, max } = attackRangeOf(unit);
+  const { min, max } = attackRangeOf(unit, map, x, y);
   return d >= min && d <= max;
 }
 
@@ -105,10 +148,17 @@ export function weatherMods(map, attacker, defender, dist) {
   if (terrainAt(map, defender.x, defender.y).name === 'Forest') hit -= w.forestAvo;
   const dmg = isMagicWeapon(weapon) ? w.magicDmg : 0;
   const notes = [];
-  if (w.bowHit && weapon === 'bow') notes.push('rain-slick bowstring');
-  if (w.rangedHit && dist > 1) notes.push('fog swallows the shot');
-  if (w.allHit) notes.push('storm winds');
-  if (dmg) notes.push('storm-fed magic');
+  if (map.weather === 'night') {
+    notes.push('night gloom');
+    if (weapon === 'bow') notes.push('dim bowstring');
+    if (dist > 1) notes.push('dark swallows the shot');
+    if (dmg) notes.push('moon-fed magic');
+  } else {
+    if (w.bowHit && weapon === 'bow') notes.push('rain-slick bowstring');
+    if (w.rangedHit && dist > 1) notes.push('fog swallows the shot');
+    if (w.allHit) notes.push('storm winds');
+    if (dmg) notes.push('storm-fed magic');
+  }
   return { hit, dmg, note: notes.join(', ') };
 }
 
@@ -146,50 +196,82 @@ function strikeStats(map, attacker, defender, opts = {}) {
   const dist = opts.dist !== undefined ? opts.dist : manhattan(attacker, defender);
   const weather = weatherMods(map, attacker, defender, dist);
   const support = opts.support || { hit: 0, dmg: 0 };
+  const skillId = classOf(attacker).skill.id;
+  const armed = Boolean(attacker.skillArmed) && !opts.isCounterSkillSpent;
   let dmg = attacker.atk + weapon.might + tri.dmg + effectivenessBonus(attacker.cls, defender.cls)
     - guard - terrainDef - (defender.bulwark || 0) + weather.dmg + support.dmg;
-  if (opts.chargeBonus) dmg += 4;
+  if (opts.chargeBonus) dmg += skillId === 'crusade' ? 7 : 4;
   if (opts.riposteBonus) dmg += 5;
-  if (opts.diveBonus) dmg += 5;
+  if (opts.diveBonus) dmg += skillId === 'skyrend' ? 8 : 5;
+  if (armed && skillId === 'flurry' && !opts.isCounter) dmg += 6;
+  if (armed && skillId === 'phalanx' && !opts.isCounter) dmg += 4;
+  if (armed && skillId === 'inferno' && !opts.isCounter) dmg += 3;
+  if (armed && skillId === 'soulrend' && !opts.isCounter) dmg += 3;
+  if (opts.ballista) dmg += 5;
   dmg = Math.max(0, dmg);
   const avoid = defender.spd * 2 + defender.luck + terrain.avo;
-  const hit = Math.max(5, Math.min(99, weapon.hit + attacker.skl * 2 + tri.hit + weather.hit + support.hit - avoid));
+  let hitBonus = 0;
+  if (armed && skillId === 'deadeye' && !opts.isCounter) hitBonus += 15;
+  if (opts.ballista) hitBonus -= 5;
+  const hit = Math.max(5, Math.min(99, weapon.hit + attacker.skl * 2 + tri.hit + weather.hit + support.hit + hitBonus - avoid));
   let crit = weapon.crit + Math.floor(attacker.skl / 2) - defender.luck;
   if (attacker.cls === 'boss' && attacker.phase2) crit += 10;
+  if (isTier2(attacker)) crit += TIER2_CRIT;
+  if (armed && skillId === 'flurry' && !opts.isCounter) crit += 20;
+  if (armed && skillId === 'deadeye' && !opts.isCounter) crit += 20;
   crit = Math.max(0, Math.min(60, crit));
-  return { dmg, hit, crit, tri: tri.label, terrainName: terrain.name, magic, weatherNote: weather.note };
+  return { dmg, hit, crit, tri: tri.label, terrainName: terrain.name, magic, weatherNote: weather.note, tier2: isTier2(attacker), ballista: Boolean(opts.ballista) };
 }
 
 // The forecast shown before confirming: damage per strike, hit and crit
 // chances, how many strikes each side gets (a 4+ speed edge doubles), and
-// whether the defender can counter from this distance. Weather, support
-// and bonds are folded in and named, so the card never lies.
+// whether the defender can counter from this distance. Weather, support,
+// bonds, tier-2 mastery and skills, ballista fire and night fog-of-war
+// visibility are folded in and named, so the card never lies. On a
+// fog-of-war map an unseen defender is simply not in range.
 export function forecast(map, attacker, defender, fromX = attacker.x, fromY = attacker.y, units = null, bonds = null) {
   const dist = Math.abs(defender.x - fromX) + Math.abs(defender.y - fromY);
-  const aRange = attackRangeOf(attacker);
-  const inRange = dist >= aRange.min && dist <= aRange.max;
-  const pierce = attacker.cls === 'spear' && attacker.skillArmed;
-  const chargeBonus = attacker.cls === 'cavalry' && attacker.skillArmed && attacker.movedTiles >= 3;
-  const diveBonus = attacker.cls === 'pegasus' && attacker.skillArmed && attacker.movedTiles >= 4;
+  const aRange = attackRangeOf(attacker, map, fromX, fromY);
+  const ballista = Boolean(aRange.ballista);
+  const visible = !units || isVisibleTo(map, units, attacker.side, defender.x, defender.y);
+  const inRange = visible && dist >= aRange.min && dist <= aRange.max;
+  const aSkill = classOf(attacker).skill.id;
+  const pierce = attacker.skillArmed && (aSkill === 'pierce' || aSkill === 'phalanx');
+  const chargeBonus = attacker.skillArmed && (aSkill === 'charge' || aSkill === 'crusade') && attacker.movedTiles >= 3;
+  const diveBonus = attacker.skillArmed && ((aSkill === 'dive' && attacker.movedTiles >= 4) || (aSkill === 'skyrend' && attacker.movedTiles >= 3));
   const support = supportBonus(units, attacker, fromX, fromY, bonds);
-  const atk = strikeStats(map, attacker, defender, { pierce, chargeBonus, diveBonus, support, dist });
+  const atk = strikeStats(map, attacker, defender, { pierce, chargeBonus, diveBonus, support, dist, ballista });
   const atkStrikes = attacker.spd - defender.spd >= 4 ? 2 : 1;
-  const dRange = attackRangeOf(defender);
+  const dRange = attackRangeOf(defender, map, defender.x, defender.y);
+  const counterBallista = Boolean(dRange.ballista);
   const canCounter = defender.alive && classOf(defender).weapon !== 'staff' && !diveBonus
     && dist >= dRange.min && dist <= dRange.max;
   let counter = null;
   let counterStrikes = 0;
   if (canCounter) {
-    const riposteBonus = defender.cls === 'blade' && defender.skillArmed;
-    const counterPierce = defender.cls === 'spear' && defender.skillArmed;
+    const dSkill = classOf(defender).skill.id;
+    const riposteBonus = dSkill === 'riposte' && defender.skillArmed;
+    const counterPierce = defender.skillArmed && (dSkill === 'pierce' || dSkill === 'phalanx');
     const counterSupport = supportBonus(units, defender, defender.x, defender.y, bonds);
-    counter = strikeStats(map, defender, attacker, { riposteBonus, pierce: counterPierce, support: counterSupport, dist });
+    counter = strikeStats(map, defender, attacker, { riposteBonus, pierce: counterPierce, support: counterSupport, dist, isCounter: true, ballista: counterBallista });
     counterStrikes = defender.spd - attacker.spd >= 4 ? 2 : 1;
   }
   const expected = (atk.dmg * atkStrikes * atk.hit) / 100;
   const counterExpected = counter ? (counter.dmg * counterStrikes * counter.hit) / 100 : 0;
+  const skillNotes = [];
+  if (ballista) skillNotes.push('ballista +5 dmg, -5 hit');
+  if (isTier2(attacker)) skillNotes.push(`tier-2 mastery +${TIER2_CRIT} crit`);
+  if (attacker.skillArmed && aSkill === 'flurry') skillNotes.push('Ember Flurry +6 dmg, +20 crit');
+  if (attacker.skillArmed && aSkill === 'phalanx') skillNotes.push('Phalanx +4, ignores terrain defence');
+  if (attacker.skillArmed && aSkill === 'deadeye') skillNotes.push('Deadeye +15 hit, +20 crit');
+  if (attacker.skillArmed && aSkill === 'inferno') skillNotes.push('Inferno +3, splash 7');
+  if (attacker.skillArmed && aSkill === 'soulrend') skillNotes.push('Soul Rend +3, drains full damage');
+  if (chargeBonus && aSkill === 'crusade') skillNotes.push('Crusade Charge +7, heals 4');
+  if (diveBonus && aSkill === 'skyrend') skillNotes.push('Sky Rend +8');
+  if (!visible) skillNotes.push('hidden by night fog — move closer to see');
   return {
     inRange,
+    visible,
     dist,
     atk,
     atkStrikes,
@@ -201,14 +283,72 @@ export function forecast(map, attacker, defender, fromX = attacker.x, fromY = at
     counterExpected,
     support,
     diveBonus,
+    ballista,
+    skillNote: skillNotes.join(' · '),
     weatherNote: atk.weatherNote,
     bossPhase2: defender.cls === 'boss' && defender.phase2,
   };
 }
 
+// Terrain destruction: battering a wall or bridge. Damage is honest and
+// deterministic (no hit roll against stone): attack + weapon might +
+// siege craft - the structure's defence, at least 1. Magic cracks stone
+// for +4, heavy axes +2. A bridge with a unit standing on it cannot be
+// targeted — you cannot drop the span from under a soldier.
+export function forecastBreakable(map, units, attacker, x, y, fromX = attacker.x, fromY = attacker.y) {
+  const target = breakableAt(map, x, y);
+  if (!target) return null;
+  const dist = Math.abs(x - fromX) + Math.abs(y - fromY);
+  const range = attackRangeOf(attacker, map, fromX, fromY);
+  const occupied = units ? Boolean(unitAt(units, x, y)) : false;
+  const kind = BREAKABLE_KINDS[target.kind];
+  const dmg = Math.max(1, attacker.atk + weaponOf(attacker).might + siegeBonus(attacker.cls) - kind.def);
+  const visible = !units || isVisibleTo(map, units, attacker.side, x, y);
+  return {
+    target, dist, dmg, hp: target.hp, maxHp: target.maxHp,
+    inRange: visible && !occupied && dist >= range.min && dist <= range.max,
+    occupied, visible, ballista: Boolean(range.ballista),
+    lethal: dmg >= target.hp, name: kind.name,
+    note: siegeBonus(attacker.cls) ? `siege craft +${siegeBonus(attacker.cls)}` : '',
+  };
+}
+
+// Apply one battering strike. Returns events for the renderer/log:
+// breakHit always, breakDown when the structure falls and the ground
+// itself changes (wall -> rubble, bridge -> river).
+export function attackBreakable(map, units, attacker, x, y) {
+  const fc = forecastBreakable(map, units, attacker, x, y);
+  if (!fc || !fc.inRange) return [];
+  const target = fc.target;
+  target.hp = Math.max(0, target.hp - fc.dmg);
+  const events = [{ type: 'breakHit', from: attacker.id, x, y, dmg: fc.dmg, hp: target.hp, name: fc.name }];
+  if (target.hp <= 0) {
+    target.destroyed = true;
+    setTerrainChar(map, x, y, BREAKABLE_KINDS[target.kind].becomes);
+    events.push({ type: 'breakDown', from: attacker.id, x, y, name: fc.name, becomes: BREAKABLE_KINDS[target.kind].becomes });
+  }
+  if (attacker.skillArmed) attacker.skillArmed = false;
+  return events;
+}
+
 export function healAmount(healer) {
   const base = 8 + healer.atk;
-  return healer.cls === 'healer' && healer.skillArmed ? base * 2 : base;
+  const skillId = classOf(healer).skill.id;
+  return healer.skillArmed && (skillId === 'mend' || skillId === 'radiance') ? base * 2 : base;
+}
+
+// Radiance (bishop): the mended ally's neighbours are mended too.
+// Returns [{unit, amount}] for living allies beside the target.
+export function radianceSplash(units, healer, target) {
+  if (!healer.skillArmed || classOf(healer).skill.id !== 'radiance') return [];
+  const out = [];
+  for (const other of units) {
+    if (!other.alive || other.side !== healer.side || other === target || other === healer) continue;
+    if (manhattan(other, target) !== 1) continue;
+    const amount = Math.min(6, other.maxHp - other.hp);
+    if (amount > 0) out.push({ unit: other, amount });
+  }
+  return out;
 }
 
 // The warlord's second wind: at half health Malachar enrages once —
@@ -239,20 +379,29 @@ export function resolveCombat(map, units, rng, attacker, defender, bonds = null)
     const dmg = crit ? stats.dmg * 3 : stats.dmg;
     target.hp = Math.max(0, target.hp - dmg);
     events.push({ type: crit ? 'crit' : 'hit', from: who.id, to: target.id, dmg, x: target.x, y: target.y, counter: isCounter });
-    if (who.cls === 'darkmage' && who.skillArmed && who.alive && dmg > 0) {
-      const healed = Math.min(Math.floor(dmg / 2), who.maxHp - who.hp);
+    const whoSkill = classOf(who).skill.id;
+    if ((whoSkill === 'drain' || whoSkill === 'soulrend') && who.skillArmed && who.alive && dmg > 0) {
+      const healed = Math.min(whoSkill === 'soulrend' ? dmg : Math.floor(dmg / 2), who.maxHp - who.hp);
       if (healed > 0) {
         who.hp += healed;
         events.push({ type: 'drain', from: who.id, to: who.id, dmg: healed, x: who.x, y: who.y });
       }
     }
-    if (who.cls === 'mage' && who.skillArmed && !isCounter) {
+    if ((whoSkill === 'nova' || whoSkill === 'inferno') && who.skillArmed && !isCounter) {
+      const splashDmg = whoSkill === 'inferno' ? 7 : 4;
       for (const other of units) {
         if (other.alive && other.side !== who.side && other !== target && manhattan(other, target) === 1) {
-          other.hp = Math.max(0, other.hp - 4);
-          events.push({ type: 'splash', from: who.id, to: other.id, dmg: 4, x: other.x, y: other.y });
+          other.hp = Math.max(0, other.hp - splashDmg);
+          events.push({ type: 'splash', from: who.id, to: other.id, dmg: splashDmg, x: other.x, y: other.y });
           if (other.hp <= 0) killUnit(other, who, events);
         }
+      }
+    }
+    if (whoSkill === 'crusade' && who.skillArmed && !isCounter && who.alive && who.movedTiles >= 3 && dmg > 0) {
+      const healed = Math.min(4, who.maxHp - who.hp);
+      if (healed > 0) {
+        who.hp += healed;
+        events.push({ type: 'drain', from: who.id, to: who.id, dmg: healed, x: who.x, y: who.y });
       }
     }
     if (target.hp <= 0) killUnit(target, who, events);
@@ -281,6 +430,8 @@ export function explainMiss(map, attacker, defender) {
   const terrain = terrainAt(map, defender.x, defender.y);
   const tri = triangleBonus(classOf(attacker).weapon, classOf(defender).weapon);
   const dist = manhattan(attacker, defender);
+  if (map.weather === 'night' && dist > 1) return 'the dark';
+  if (map.weather === 'night') return 'night gloom';
   if (map.weather === 'rain' && classOf(attacker).weapon === 'bow') return 'rain-slick bowstring';
   if (map.weather === 'fog' && dist > 1) return 'the fog';
   if (map.weather === 'storm') return 'storm winds';
@@ -292,13 +443,16 @@ export function explainMiss(map, attacker, defender) {
 
 // XP: chip damage teaches a little, a kill teaches a lot, healing counts.
 // Returns level-up stat gains when a threshold is crossed (100 XP a level,
-// growth rolls on the battle RNG so replays stay honest).
+// growth rolls on the battle RNG so replays stay honest). Crossing into
+// promotion level flags promotionReady so the deploy screen and banners
+// can offer the tier-2 class the moment the battle ends.
 export function grantXp(rng, unit, amount) {
   if (!unit.alive) return null;
   unit.xp += amount;
   if (unit.xp < 100) return null;
   unit.xp -= 100;
   unit.level += 1;
+  if (unit.level >= PROMO_LEVEL && baseClassOf(unit.cls) === unit.cls && unit.cls !== 'boss') unit.promotionReady = true;
   const growth = classOf(unit).growth;
   const gains = {};
   for (const stat of ['hp', 'atk', 'def', 'res', 'spd', 'skl']) {

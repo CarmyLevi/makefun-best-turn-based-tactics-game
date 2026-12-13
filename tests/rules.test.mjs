@@ -1,19 +1,22 @@
 // Node tests for Ember Banner rules: pathfinding over terrain costs,
 // damage math and the weapon triangle, AI plan legality, seeded RNG
-// determinism, objectives and XP growth. Run: node --test tests/
+// determinism, objectives, XP growth, tier-2 promotions, night
+// fog-of-war, siege destruction and ballistae, replay history and
+// New Game+. Run: node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { makeRng, seedFromText } from '../game/src/rng.js';
-import { MAPS, proceduralMap, terrainAt, moveCost, WEATHER } from '../game/src/maps.js';
-import { makeUnit, makePlayerRoster, triangleBonus, CLASSES, bondRank, bondPartner } from '../game/src/classes.js';
+import { MAPS, proceduralMap, terrainAt, moveCost, WEATHER, breakableAt } from '../game/src/maps.js';
+import { makeUnit, makePlayerRoster, triangleBonus, CLASSES, bondRank, bondPartner, canPromote, promoteUnit, PROMO_LEVEL, PROMOTION_GAINS, isTier2 } from '../game/src/classes.js';
 import {
   reachableTiles, attackTilesFrom, forecast, resolveCombat, grantXp,
   checkObjective, turnOrder, key, threatTiles, dangerTilesForSide, expectedDamage,
-  weatherMods, supportBonus, checkBossPhase,
+  weatherMods, supportBonus, checkBossPhase, forecastBreakable, attackBreakable,
+  visibleTiles, isVisibleTo, healAmount, radianceSplash, attackRangeOf,
 } from '../game/src/rules.js';
 import { planEnemyTurn, isLegalPlan } from '../game/src/ai.js';
-import { newCampaign, startBattle, endEnemyPhase, afterAction, runSummary, deployedRoster } from '../game/src/state.js';
+import { newCampaign, newGamePlus, startBattle, endEnemyPhase, afterAction, runSummary, deployedRoster, promoteHero, replayFrame, battleLogSummary, snapshotBattle, recordReplayEvent } from '../game/src/state.js';
 
 function duel(mapIndex = 0) {
   const campaign = newCampaign(42, false);
@@ -215,17 +218,26 @@ test('campaign battle starts with 6 heroes and enemies placed', () => {
   assert.equal(spots.size, battle.units.length, 'no stacked units');
 });
 
-test('all five campaign maps are well-formed and passable', () => {
-  assert.equal(MAPS.length, 5);
+test('all seven campaign maps are well-formed and passable', () => {
+  assert.equal(MAPS.length, 7);
   for (const map of MAPS) {
     assert.equal(map.rows.length, 11, map.id);
     assert.ok(map.rows.every((r) => r.length === 14), `${map.id} rows are 14 wide`);
     assert.ok(WEATHER[map.weather], `${map.id} has weather`);
     for (const e of map.enemies) assert.notEqual(map.rows[e.y][e.x], 'W', `${map.id} enemy not in water`);
+    for (const e of map.enemies) assert.notEqual(map.rows[e.y][e.x], 'X', `${map.id} enemy not inside a wall`);
     for (const [x, y] of map.playerSpots) assert.notEqual(map.rows[y][x], 'W', `${map.id} spot not in water`);
     const spots = new Set(map.enemies.map((e) => key(e.x, e.y)));
     assert.equal(spots.size, map.enemies.length, `${map.id} enemies not stacked`);
+    for (const b of map.breakables || []) {
+      assert.ok(['X', 'B'].includes(map.rows[b.y][b.x]), `${map.id} breakable sits on its structure`);
+    }
   }
+  assert.equal(MAPS[5].fogOfWar, true, 'night ambush hides the field');
+  assert.equal(MAPS[5].weather, 'night');
+  assert.equal(MAPS[6].objective, 'seize', 'castle siege seizes the throne');
+  assert.ok(MAPS[6].breakables.length >= 8, 'siege walls and bridges are breakable');
+  assert.ok(MAPS[6].rows.some((r) => r.includes('A')), 'siege fields ballistae');
 });
 
 test('pegasus knight flies over rivers and fears bows', () => {
@@ -421,4 +433,267 @@ test('victory grade rewards speed and survival', () => {
   for (const e of slow.units.filter((u) => u.side === 'enemy')) e.alive = false;
   afterAction(slow);
   assert.equal(runSummary(slow).grade, 'B');
+});
+
+test('promotion at level 5 grants tier-2 class, stats and mastery', () => {
+  const rng = makeRng(7);
+  const unit = makeUnit('pegasus', 'player', 'Lira', 6);
+  assert.equal(canPromote(unit), false, 'level 1 cannot promote');
+  for (let i = 0; i < 4; i += 1) grantXp(rng, unit, 100);
+  assert.equal(unit.level, PROMO_LEVEL);
+  assert.equal(unit.promotionReady, true, 'level-up flags promotion');
+  assert.equal(canPromote(unit), true);
+  const before = { atk: unit.atk, maxHp: unit.maxHp, spd: unit.spd };
+  const result = promoteUnit(unit);
+  assert.equal(result.to, 'Falcon Knight');
+  assert.equal(unit.cls, 'falcon');
+  assert.ok(isTier2(unit));
+  assert.equal(unit.atk, before.atk + PROMOTION_GAINS.atk);
+  assert.equal(unit.maxHp, before.maxHp + PROMOTION_GAINS.hp);
+  assert.equal(unit.spd, before.spd + PROMOTION_GAINS.spd);
+  assert.equal(CLASSES.falcon.skill.id, 'skyrend');
+  assert.equal(promoteUnit(unit), null, 'no double promotion');
+  // Tier-2 mastery is in the forecast: +5 crit over the same tier-1 strike.
+  const battle = duel(0);
+  const foe = battle.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  unit.x = 5; unit.y = 5; foe.x = 6; foe.y = 5;
+  const tier1 = makeUnit('pegasus', 'player', 'T', 0);
+  Object.assign(tier1, { x: 5, y: 5, atk: unit.atk, skl: unit.skl, spd: unit.spd });
+  assert.equal(forecast(battle.map, unit, foe).atk.crit, forecast(battle.map, tier1, foe).atk.crit + 5);
+});
+
+test('tier-2 skills are forecast-honest: flurry, deadeye, skyrend, phalanx', () => {
+  const battle = duel(0);
+  const foe = battle.units.find((u) => u.cls === 'armor' && u.side === 'enemy');
+  const master = makeUnit('swordmaster', 'player', 'Rowan', 0);
+  master.x = 5; master.y = 5; foe.x = 6; foe.y = 5;
+  const plain = forecast(battle.map, master, foe);
+  master.skillArmed = true;
+  const flurry = forecast(battle.map, master, foe);
+  assert.equal(flurry.atk.dmg, plain.atk.dmg + 6, 'Ember Flurry +6');
+  assert.equal(flurry.atk.crit, Math.min(60, plain.atk.crit + 20), 'Ember Flurry +20 crit');
+  assert.ok(flurry.skillNote.includes('Ember Flurry'));
+  const sniper = makeUnit('sniper', 'player', 'Tomas', 2);
+  sniper.x = 2; sniper.y = 5; sniper.skillArmed = true;
+  assert.equal(attackRangeOf(sniper).max, 4, 'Deadeye reaches 4');
+  const deadeye = forecast(battle.map, sniper, foe);
+  assert.ok(deadeye.inRange && deadeye.skillNote.includes('Deadeye'));
+  const falcon = makeUnit('falcon', 'player', 'Lira', 6);
+  falcon.x = 5; falcon.y = 5; falcon.movedTiles = 3; falcon.skillArmed = true;
+  const rend = forecast(battle.map, falcon, foe);
+  assert.equal(rend.counter, null, 'Sky Rend cannot be countered');
+  falcon.skillArmed = false;
+  assert.equal(rend.atk.dmg, forecast(battle.map, falcon, foe).atk.dmg + 8, 'Sky Rend +8');
+  const sentinel = makeUnit('sentinel', 'player', 'Sera', 1);
+  sentinel.x = 4; sentinel.y = 3;
+  const forestFoe = battle.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  forestFoe.x = 4; forestFoe.y = 2;
+  const covered = forecast(battle.map, sentinel, forestFoe).atk.dmg;
+  sentinel.skillArmed = true;
+  assert.equal(forecast(battle.map, sentinel, forestFoe).atk.dmg, covered + 5, 'Phalanx +4 and ignores forest defence');
+});
+
+test('radiance mends neighbours and soul rend drains in full', () => {
+  const battle = duel(0);
+  const bishop = makeUnit('bishop', 'player', 'Kellan', 4);
+  bishop.skillArmed = true;
+  const ally = battle.units.find((u) => u.cls === 'blade' && u.side === 'player');
+  const neighbour = battle.units.find((u) => u.cls === 'spear' && u.side === 'player');
+  ally.x = 5; ally.y = 5; ally.hp = 10;
+  neighbour.x = 6; neighbour.y = 5; neighbour.hp = neighbour.maxHp - 10;
+  battle.units.push(bishop);
+  const splash = radianceSplash(battle.units, bishop, ally);
+  assert.equal(splash.length, 1);
+  assert.equal(splash[0].amount, 6);
+  assert.equal(healAmount(bishop), (8 + bishop.atk) * 2);
+  let sawFullDrain = false;
+  for (let seed = 1; seed <= 60 && !sawFullDrain; seed += 1) {
+    const b2 = duel(0);
+    const sorc = makeUnit('sorcerer', 'player', 'Corin', 7);
+    sorc.x = 5; sorc.y = 5; sorc.hp = 5; sorc.skillArmed = true;
+    b2.units.push(sorc);
+    const armor = b2.units.find((u) => u.cls === 'armor' && u.side === 'enemy');
+    armor.x = 6; armor.y = 5;
+    const events = resolveCombat(b2.map, b2.units, makeRng(seed), sorc, armor);
+    const hit = events.find((e) => (e.type === 'hit' || e.type === 'crit') && e.from === sorc.id);
+    const drain = events.find((e) => e.type === 'drain');
+    if (hit && drain) {
+      sawFullDrain = true;
+      assert.equal(drain.dmg, Math.min(hit.dmg, sorc.maxHp - 5), 'Soul Rend heals the full damage');
+    }
+  }
+  assert.ok(sawFullDrain, 'a soul-rend drain fired within 60 seeds');
+});
+
+test('night fog-of-war hides unseen foes and ambushers wait', () => {
+  const battle = duel(5);
+  assert.equal(battle.map.fogOfWar, true);
+  const hero = battle.units.find((u) => u.side === 'player');
+  const farFoe = battle.units.find((u) => u.side === 'enemy' && u.ambush);
+  assert.ok(farFoe, 'ambushers are flagged');
+  assert.equal(isVisibleTo(battle.map, battle.units, 'player', farFoe.x, farFoe.y), false, 'far ambusher unseen');
+  const fc = forecast(battle.map, hero, farFoe, hero.x, hero.y, battle.units, battle.bonds);
+  assert.equal(fc.inRange, false, 'unseen foe cannot be targeted');
+  assert.equal(fc.visible, false);
+  // Tier-2 heroes see one tile farther.
+  const falcon = makeUnit('falcon', 'player', 'Lira', 6);
+  falcon.x = hero.x; falcon.y = hero.y;
+  const withFalcon = visibleTiles(battle.map, [...battle.units, falcon], 'player');
+  assert.ok(withFalcon.size > visibleTiles(battle.map, battle.units, 'player').size, 'tier-2 sight is wider');
+  // Ambushers hold still until a hero closes within 4 tiles.
+  const plan = planEnemyTurn(battle.map, battle.units, farFoe, null);
+  assert.equal(plan.type, 'wait');
+  assert.equal(plan.ambush, true);
+  assert.ok(isLegalPlan(battle.map, battle.units, farFoe, plan));
+  hero.x = farFoe.x; hero.y = farFoe.y + 3;
+  const sprung = planEnemyTurn(battle.map, battle.units, farFoe, null);
+  assert.ok(isLegalPlan(battle.map, battle.units, farFoe, sprung), 'sprung ambush plan is legal');
+  // Night weather bends the forecast like every other sky.
+  const archer = battle.units.find((u) => u.cls === 'archer' && u.side === 'player');
+  const spear = battle.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  archer.x = 5; archer.y = 5; spear.x = 6; spear.y = 5;
+  const clearHit = forecast({ ...battle.map, weather: 'clear', fogOfWar: false }, archer, spear).atk.hit;
+  const nightHit = forecast({ ...battle.map, fogOfWar: false }, archer, spear).atk.hit;
+  assert.equal(nightHit, clearHit - 13, 'night: -5 all, -8 bowstring');
+});
+
+test('siege: walls fall to rubble, bridges to river, ballista fires far', () => {
+  const battle = duel(6);
+  const wall = breakableAt(battle.map, 6, 3);
+  assert.ok(wall && wall.kind === 'wall');
+  const mage = battle.units.find((u) => u.cls === 'mage' && u.side === 'player');
+  mage.x = 6; mage.y = 5;
+  const fc = forecastBreakable(battle.map, battle.units, mage, 6, 3);
+  assert.ok(fc.inRange);
+  assert.ok(fc.note.includes('siege craft'), 'magic siege bonus is named');
+  assert.equal(fc.dmg, mage.atk + 6 + 4 - 2, 'honest stone damage');
+  let events = [];
+  for (let i = 0; i < 6 && breakableAt(battle.map, 6, 3); i += 1) events = attackBreakable(battle.map, battle.units, mage, 6, 3);
+  assert.ok(events.some((e) => e.type === 'breakDown'), 'the wall fell');
+  assert.equal(battle.map.rows[3][6], 'r', 'wall became rubble');
+  assert.equal(moveCost(battle.map, 6, 3, 'blade'), 2, 'rubble is passable');
+  assert.equal(MAPS[6].rows[3][6], 'X', 'shared map definition untouched');
+  // A bridge with a soldier on it cannot be dropped.
+  const bridgeFoe = battle.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  bridgeFoe.x = 7; bridgeFoe.y = 4;
+  const blocked = forecastBreakable(battle.map, battle.units, mage, 7, 4);
+  assert.equal(blocked.inRange, false, 'occupied bridge is safe');
+  bridgeFoe.x = 7; bridgeFoe.y = 3;
+  mage.x = 7; mage.y = 6;
+  for (let i = 0; i < 8 && breakableAt(battle.map, 7, 4); i += 1) attackBreakable(battle.map, battle.units, mage, 7, 4);
+  assert.equal(battle.map.rows[4][7], 'W', 'bridge became river');
+  // Ballista: range 3-5, +5 damage, -5 hit, all in the forecast.
+  const archer = battle.units.find((u) => u.cls === 'archer' && u.side === 'player');
+  archer.x = 1; archer.y = 8;
+  assert.deepEqual(attackRangeOf(archer, battle.map), { min: 3, max: 5, ballista: true });
+  const boss = battle.units.find((u) => u.cls === 'boss');
+  boss.x = 5; boss.y = 8;
+  const ballistaFc = forecast(battle.map, archer, boss, 1, 8, battle.units, battle.bonds);
+  assert.ok(ballistaFc.inRange && ballistaFc.ballista);
+  assert.ok(ballistaFc.skillNote.includes('ballista'));
+  // Compare without support so only the ballista modifier differs.
+  const ballistaSolo = forecast(battle.map, archer, boss, 1, 8);
+  const plainFc = forecast(battle.map, archer, boss, 3, 8);
+  assert.equal(ballistaSolo.atk.hit, ballistaFc.atk.hit - ballistaFc.support.hit);
+  assert.equal(ballistaSolo.atk.dmg, plainFc.atk.dmg + 5, 'ballista +5 damage');
+  assert.equal(ballistaSolo.atk.hit, plainFc.atk.hit - 5, 'ballista -5 hit');
+  // Fliers still cannot cross standing walls.
+  assert.equal(moveCost(battle.map, 5, 3, 'falcon'), 99);
+  assert.equal(moveCost(battle.map, 5, 3, 'pegasus'), 99);
+});
+
+test('AI batters walls and plans stay legal on the siege map', () => {
+  const battle = duel(6);
+  for (const enemy of battle.units.filter((u) => u.side === 'enemy')) {
+    const plan = planEnemyTurn(battle.map, battle.units, enemy, null);
+    assert.ok(isLegalPlan(battle.map, battle.units, enemy, plan), `${enemy.cls} siege plan legal`);
+  }
+  const hero = battle.units.find((u) => u.cls === 'mage' && u.side === 'player');
+  hero.x = 6; hero.y = 6;
+  const plan = planEnemyTurn(battle.map, battle.units, hero, null);
+  assert.ok(isLegalPlan(battle.map, battle.units, hero, plan), 'hero siege plan legal');
+  if (plan.type === 'break') assert.equal(battle.map.breakables.find((b) => b.x === plan.breakX && b.y === plan.breakY).kind, 'wall');
+});
+
+test('replay history scrubs turns and the log stays concise', () => {
+  const battle = duel(6);
+  assert.equal(battle.history.length, 1, 'deployment frame recorded');
+  recordReplayEvent(battle, 'Mira cracks the west wall.');
+  snapshotBattle(battle, 'Turn 2 · breach');
+  const frame = replayFrame(battle, 1);
+  assert.equal(frame.total, 2);
+  assert.equal(frame.frame.label, 'Turn 2 · breach');
+  assert.ok(frame.frame.units.length >= 12, 'frame froze every unit');
+  assert.equal(replayFrame(battle, 99).index, 1, 'scrubber clamps');
+  for (let i = 0; i < 12; i += 1) recordReplayEvent(battle, `Event ${i} happens.`);
+  const summary = battleLogSummary(battle, 7);
+  assert.ok(summary.length <= 7, 'log summary is concise');
+  assert.ok(summary.some((l) => l.includes('more turns')), 'middle is elided honestly');
+  for (const foe of battle.units.filter((u) => u.side === 'enemy')) foe.alive = false;
+  afterAction(battle);
+  const run = runSummary(battle);
+  assert.ok(run.replayTurns >= 3, 'victory frame recorded');
+  assert.ok(run.logSummary.length > 0);
+  assert.equal(run.campaignComplete, true, 'siege victory completes the campaign');
+});
+
+test('new game plus carries levels, bonds and promotions vs stronger foes', () => {
+  const campaign = newCampaign(42, false);
+  const rng = makeRng(3);
+  const lira = campaign.roster.find((u) => u.name === 'Lira');
+  for (let i = 0; i < 4; i += 1) grantXp(rng, lira, 100);
+  assert.ok(promoteHero(campaign, lira.id), 'deploy-screen promotion works');
+  campaign.bonds = { 'Corin|Lira': 22 };
+  campaign.totalKills = 40;
+  const ng = newGamePlus(campaign);
+  assert.equal(ng.ngPlus, 1);
+  const ngLira = ng.roster.find((u) => u.name === 'Lira');
+  assert.equal(ngLira.cls, 'falcon', 'promotion carried into NG+');
+  assert.equal(ngLira.level, lira.level, 'level carried into NG+');
+  assert.equal(ngLira.hp, ngLira.maxHp, 'wounds mend between cycles');
+  assert.equal(ng.bonds['Corin|Lira'], 22, 'bonds carried into NG+');
+  const ngBattle = startBattle(ng, 0);
+  const plainBattle = startBattle(newCampaign(42, false), 0);
+  const ngFoe = ngBattle.units.find((u) => u.side === 'enemy');
+  const plainFoe = plainBattle.units.find((u) => u.side === 'enemy' && u.cls === ngFoe.cls);
+  assert.ok(ngFoe.maxHp > plainFoe.maxHp, 'NG+ foes are tougher');
+  assert.ok(ngFoe.atk > plainFoe.atk, 'NG+ foes hit harder');
+  assert.equal(ngFoe.level, plainFoe.level + 2, 'NG+ foes are two levels up');
+});
+
+test('AI-vs-AI battles on night and siege maps always terminate', () => {
+  for (const mapIndex of [5, 6]) {
+    const campaign = newCampaign(900 + mapIndex, false);
+    const battle = startBattle(campaign, mapIndex);
+    let result = null;
+    for (let turn = 0; turn < 80 && !result; turn += 1) {
+      for (const side of ['player', 'enemy']) {
+        for (const unit of battle.units.filter((u) => u.alive && u.side === side)) {
+          if (!unit.alive) continue;
+          const plan = planEnemyTurn(battle.map, battle.units, unit, null, { bonds: battle.bonds });
+          if (plan.x !== undefined) { unit.x = plan.x; unit.y = plan.y; unit.movedTiles = (plan.path || []).length - 1; }
+          if (plan.type === 'attack') {
+            const target = battle.units.find((u) => u.id === plan.targetId);
+            if (target && target.alive) resolveCombat(battle.map, battle.units, battle.rng, unit, target, battle.bonds);
+          } else if (plan.type === 'break') {
+            attackBreakable(battle.map, battle.units, unit, plan.breakX, plan.breakY);
+          } else if (plan.type === 'heal') {
+            const target = battle.units.find((u) => u.id === plan.targetId);
+            if (target && target.alive) target.hp = Math.min(target.maxHp, target.hp + healAmount(unit));
+          }
+          unit.acted = true;
+          result = afterAction(battle);
+          if (result) break;
+        }
+        if (result) break;
+        battle.units.forEach((u) => { u.acted = false; });
+      }
+      if (!result) {
+        battle.turn += 1;
+        battle.units.forEach((u) => { u.acted = false; });
+        result = checkObjective(battle.map, battle.units, battle.turn);
+      }
+    }
+    assert.ok(result === 'victory' || result === 'defeat', `map ${mapIndex} terminated with ${result}`);
+  }
 });

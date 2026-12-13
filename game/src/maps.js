@@ -1,8 +1,10 @@
-// Maps, terrain and weather for Ember Banner. Five handcrafted campaign
+// Maps, terrain and weather for Ember Banner. Seven handcrafted campaign
 // maps, each with its own objective and weather, plus a seeded procedural
 // skirmish generator. Terrain drives movement cost, cover and healing,
 // and weather bends hit rates, so where and when a unit stands matters as
-// much as which unit it is.
+// much as which unit it is. The last two maps add night fog-of-war with
+// ambushers, and a castle siege with ballistae and breakable walls and
+// bridges — stone that can be battered down mid-battle.
 
 export const TERRAIN = {
   '.': { name: 'Plain', cost: 1, def: 0, avo: 0, heal: 0, color: '#8fae5f', dark: '#7c9a50' },
@@ -16,16 +18,33 @@ export const TERRAIN = {
   M: { name: 'Peak', cost: 3, def: 2, avo: 20, heal: 0, color: '#8d8577', dark: '#776f60' },
   G: { name: 'Escape Gate', cost: 1, def: 2, avo: 10, heal: 0, color: '#b8c4ce', dark: '#9fb0bc' },
   L: { name: 'Lava', cost: 2, def: 0, avo: 0, heal: -3, color: '#c1440e', dark: '#a83a0c' },
+  // Siege terrain: castle walls block movement entirely until battered
+  // down into rubble; a ballista tile turns its crew into long-range
+  // artillery (range 3-5, +5 damage, -5 hit — all in the forecast).
+  X: { name: 'Castle Wall', cost: 99, def: 3, avo: 0, heal: 0, color: '#6b6f78', dark: '#595d66' },
+  r: { name: 'Rubble', cost: 2, def: 1, avo: 10, heal: 0, color: '#8a8378', dark: '#756e62' },
+  A: { name: 'Ballista', cost: 1, def: 1, avo: 0, heal: 0, color: '#a8895a', dark: '#93764c' },
+};
+
+// Breakable structures tracked per battle (see state.startBattle): a wall
+// falls to rubble, a bridge falls to the river. HP lives on the battle's
+// copy, never on the shared map definition.
+export const BREAKABLE_KINDS = {
+  wall: { name: 'Castle Wall', maxHp: 18, becomes: 'r', def: 2 },
+  bridge: { name: 'Bridge', maxHp: 12, becomes: 'W', def: 1 },
 };
 
 // Weather bends the forecast, honestly and visibly: rain slicks bowstrings,
-// fog swallows long shots and deepens forest cover, and a storm makes every
-// strike wilder while feeding tome and hex magic.
+// fog swallows long shots and deepens forest cover, a storm makes every
+// strike wilder while feeding tome and hex magic, and night dims every
+// shot a little while the ambush map's fog-of-war hides what no hero can
+// see (sight radius 3, tier-2 heroes see 4).
 export const WEATHER = {
   clear: { name: 'Clear', label: 'Clear skies', bowHit: 0, rangedHit: 0, allHit: 0, forestAvo: 0, magicDmg: 0 },
   rain: { name: 'Rain', label: 'Rain · bows -12 hit', bowHit: -12, rangedHit: 0, allHit: 0, forestAvo: 0, magicDmg: 0 },
   fog: { name: 'Fog', label: 'Fog · ranged -15 hit, forest +10 avoid', bowHit: 0, rangedHit: -15, allHit: 0, forestAvo: 10, magicDmg: 0 },
   storm: { name: 'Storm', label: 'Storm · all -8 hit, magic +2 dmg', bowHit: 0, rangedHit: 0, allHit: -8, forestAvo: 0, magicDmg: 2 },
+  night: { name: 'Night', label: 'Night · all -5 hit, ranged -10, sight 3', bowHit: -8, rangedHit: -10, allHit: -5, forestAvo: 5, magicDmg: 1 },
 };
 
 export const MAP_W = 14;
@@ -188,6 +207,81 @@ export const MAPS = [
       { turn: 5, cls: 'darkmage', x: 7, y: 0 },
     ],
   },
+  {
+    id: 'moonlit-ambush',
+    name: 'Map 6 · Moonlit Ambush',
+    objective: 'survive',
+    objectiveText: 'Survive the ambush: hold out for 6 turns.',
+    intro: 'Night fog-of-war: you see only 3 tiles around each hero (tier-2 heroes see 4). Ambushers strike from the dark — survive 6 turns.',
+    surviveTurns: 6,
+    fogOfWar: true,
+    sight: 3,
+    weather: 'night',
+    deployLimit: 6,
+    par: 7,
+    rows: [
+      '....FF....FF..',
+      '.F....HH....F.',
+      '....F....F....',
+      '..FF..TT..FF..',
+      '.....FFFF.....',
+      '.H...F..F...H.',
+      '....F....F....',
+      '..FF..HH..FF..',
+      '....F....F....',
+      '.T....FF....T.',
+      '....FF....FF..',
+    ],
+    playerSpots: [[6, 9], [5, 8], [7, 8], [4, 9], [8, 9], [6, 10]],
+    enemies: [
+      { cls: 'archer', x: 4, y: 2, ambush: true }, { cls: 'archer', x: 9, y: 2, ambush: true },
+      { cls: 'darkmage', x: 7, y: 3, ambush: true }, { cls: 'spear', x: 5, y: 4 },
+      { cls: 'blade', x: 8, y: 4 }, { cls: 'mage', x: 6, y: 1, ambush: true },
+      { cls: 'cavalry', x: 2, y: 5, ambush: true }, { cls: 'armor', x: 7, y: 5 },
+    ],
+    reinforcements: [
+      { turn: 2, cls: 'cavalry', x: 1, y: 6 }, { turn: 2, cls: 'cavalry', x: 12, y: 6 },
+      { turn: 4, cls: 'pegasus', x: 7, y: 0 }, { turn: 4, cls: 'darkmage', x: 3, y: 1 },
+    ],
+  },
+  {
+    id: 'castle-siege',
+    name: 'Map 7 · Castle Siege',
+    objective: 'seize',
+    objectiveText: 'Siege the castle: seize the throne inside the walls.',
+    intro: 'Batter the walls down or storm the gate bridge. Ballistae fire 3-5 tiles for +5 damage; bridges and walls can be destroyed.',
+    weather: 'clear',
+    deployLimit: 6,
+    par: 14,
+    rows: [
+      '....XXXXXX....',
+      '..F.X..S...XF.',
+      '....X.TT...X..',
+      '.FF.XXX..XXX..',
+      '....WWBBBBWW..',
+      '..H..WW..WW.H.',
+      '.FF...FF...FF.',
+      '....H....H....',
+      '.A....FF....A.',
+      '..TT......TT..',
+      '....F....F....',
+    ],
+    playerSpots: [[6, 9], [4, 8], [9, 8], [5, 9], [8, 9], [6, 10]],
+    enemies: [
+      { cls: 'boss', x: 8, y: 1 }, { cls: 'armor', x: 6, y: 2 },
+      { cls: 'armor', x: 8, y: 2 }, { cls: 'healer', x: 7, y: 2 },
+      { cls: 'darkmage', x: 5, y: 1 }, { cls: 'archer', x: 10, y: 1 },
+      { cls: 'spear', x: 7, y: 3 }, { cls: 'pegasus', x: 12, y: 5 },
+    ],
+    breakables: [
+      { x: 4, y: 3, kind: 'wall' }, { x: 5, y: 3, kind: 'wall' }, { x: 6, y: 3, kind: 'wall' },
+      { x: 9, y: 3, kind: 'wall' }, { x: 10, y: 3, kind: 'wall' }, { x: 11, y: 3, kind: 'wall' },
+      { x: 7, y: 4, kind: 'bridge' }, { x: 8, y: 4, kind: 'bridge' },
+    ],
+    reinforcements: [
+      { turn: 4, cls: 'cavalry', x: 1, y: 6 }, { turn: 4, cls: 'cavalry', x: 12, y: 6 },
+    ],
+  },
 ];
 
 export function terrainAt(map, x, y) {
@@ -206,18 +300,46 @@ export function passable(map, x, y) {
 }
 
 // Cavalry struggles in woods, armor hauls itself up peaks slowly, and a
-// pegasus knight simply flies over all of it: the same tile costs
-// different classes different movement.
+// flier simply flies over all of it — except castle walls, which block
+// even wings until they fall. The same tile costs different classes
+// different movement; tier-2 classes keep their base class's footing.
 export function moveCost(map, x, y, cls) {
-  if (cls === 'pegasus') return 1;
   const ch = terrainChar(map, x, y);
+  if (cls === 'pegasus' || cls === 'falcon') return ch === 'X' ? 99 : 1;
   const base = terrainAt(map, x, y).cost;
   if (base >= 90) return base;
-  if (cls === 'cavalry' && ch === 'F') return 3;
-  if (cls === 'cavalry' && ch === 'M') return 4;
-  if (cls === 'armor' && (ch === 'H' || ch === 'M')) return base + 1;
-  if ((cls === 'mage' || cls === 'darkmage') && ch === 'M') return 2;
+  if ((cls === 'cavalry' || cls === 'paladin') && ch === 'F') return 3;
+  if ((cls === 'cavalry' || cls === 'paladin') && ch === 'M') return 4;
+  if ((cls === 'armor' || cls === 'general') && (ch === 'H' || ch === 'M')) return base + 1;
+  if ((cls === 'mage' || cls === 'darkmage' || cls === 'sage' || cls === 'sorcerer') && ch === 'M') return 2;
   return base;
+}
+
+// A per-battle copy of a map: rows become mutable strings so destroyed
+// walls and bridges can change the ground without corrupting the shared
+// definition, and breakables gain live HP.
+export function cloneMapForBattle(map) {
+  const rows = map.rows.slice();
+  const breakables = (map.breakables || []).map((b) => ({
+    x: b.x, y: b.y, kind: b.kind,
+    hp: BREAKABLE_KINDS[b.kind].maxHp, maxHp: BREAKABLE_KINDS[b.kind].maxHp,
+    destroyed: false,
+  }));
+  return { ...map, rows, breakables, playerSpots: map.playerSpots.map((s) => s.slice()), enemies: map.enemies.map((e) => ({ ...e })) };
+}
+
+export function breakableAt(map, x, y) {
+  return (map.breakables || []).find((b) => !b.destroyed && b.x === x && b.y === y) || null;
+}
+
+// Replace one tile's terrain char (wall -> rubble, bridge -> river).
+export function setTerrainChar(map, x, y, ch) {
+  const row = map.rows[y];
+  map.rows[y] = row.slice(0, x) + ch + row.slice(x + 1);
+}
+
+export function isBallistaTile(map, x, y) {
+  return terrainChar(map, x, y) === 'A';
 }
 
 // A seeded skirmish: scatter terrain in blobs, carve a river with bridges,

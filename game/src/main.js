@@ -1,15 +1,19 @@
 // Ember Banner bootstrap: builds the view, runs the render loop, animates
-// movement along real paths, resolves combat through rules.js, sequences
-// the enemy phase one AI plan at a time, and routes buttons. Screenshot
-// mode (?shot=cover|enemy|roster|victory) stages a frozen real frame.
+// movement along real paths, resolves combat and siege battering through
+// rules.js, records replay events for the victory scrubber, sequences the
+// enemy phase one AI plan at a time (ambushes, bridge-cutting and all),
+// and routes buttons including promotion badges and New Game+.
+// Screenshot mode (?shot=cover|enemy|roster|victory) stages a frozen
+// real frame: the siege cover with a promotion moment, the night ambush,
+// the deploy screen with PROMOTE badges, and the replay victory screen.
 
 import { draw, VIEW_W, VIEW_H } from './render.js';
 import { attachInput, deselect, undoMove, selectedUnit } from './input.js';
-import { newCampaign, startBattle, beginPhase, endPlayerPhase, endEnemyPhase, afterAction, pushLog, unitById, armSkill, saveGame, loadGame, grantBondPoints, deployedRoster } from './state.js';
+import { newCampaign, newGamePlus, ngPlusXpScale, startBattle, beginPhase, endPlayerPhase, endEnemyPhase, afterAction, pushLog, unitById, armSkill, saveGame, loadGame, grantBondPoints, deployedRoster, promoteHero, recordReplayEvent, snapshotBattle } from './state.js';
 import { MAPS } from './maps.js';
-import { resolveCombat, grantXp, xpForCombat, healAmount } from './rules.js';
+import { resolveCombat, grantXp, xpForCombat, healAmount, radianceSplash, attackBreakable } from './rules.js';
 import { planEnemyTurn, pickFocusTarget } from './ai.js';
-import { classOf } from './classes.js';
+import { classOf, canPromote, baseClassOf } from './classes.js';
 import { sfx } from './audio.js';
 import { stageShot } from './shots.js';
 import { seedFromText } from './rng.js';
@@ -35,6 +39,7 @@ const view = {
   enemyTimer: 0,
   enemyQueue: [],
   deployMapIndex: 0,
+  replayIndex: null,
 };
 
 if (shot) {
@@ -45,6 +50,8 @@ if (shot) {
   view.flash = staged.flash || null;
   view.showThreat = Boolean(staged.showThreat);
   view.deployMapIndex = staged.deployMapIndex || 0;
+  view.replayIndex = staged.replayIndex !== undefined ? staged.replayIndex : null;
+  view.levelUpBanner = staged.levelUpBanner || null;
 } else {
   view.battle = startBattle(view.campaign, 0);
 }
@@ -79,21 +86,23 @@ function applyCombatEvents(battle, attacker, defender, events) {
     } else if (ev.type === 'splash') {
       addFloat(battle, ev.x, ev.y, `-${ev.dmg}`, '#ff9d45');
       const to = unitById(battle, ev.to);
-      pushLog(battle, `Ember Nova splashes ${to.name} for ${ev.dmg}.`);
+      pushLog(battle, `${ev.dmg >= 7 ? 'Inferno' : 'Ember Nova'} splashes ${to.name} for ${ev.dmg}.`);
     } else if (ev.type === 'drain') {
       addFloat(battle, ev.x, ev.y, `+${ev.dmg} DRAIN`, '#b07dff');
       const to = unitById(battle, ev.to);
-      pushLog(battle, `Hex Drain restores ${ev.dmg} HP to ${to.name}.`);
+      pushLog(battle, `${classOf(to).skill.name} restores ${ev.dmg} HP to ${to.name}.`);
       sfx.heal();
     } else if (ev.type === 'phase2') {
       addFloat(battle, ev.x, ev.y, 'MALACHAR ENRAGED!', '#ff9d45');
       pushLog(battle, 'Malachar enrages! +3 ATK, +2 SPD, +10 crit — he will not retreat.');
+      recordReplayEvent(battle, 'Malachar enrages at half health!');
       announce('Malachar enraged!');
       sfx.crit();
     } else if (ev.type === 'death') {
       const to = unitById(battle, ev.to);
       sfx.death();
       pushLog(battle, `${to.name} falls!`);
+      recordReplayEvent(battle, `${to.name} (${classOf(to).name}) falls.`);
       if (to.side === 'enemy') { battle.stats.kills += 1; killed = true; }
       if (to.side === 'player') battle.stats.playerDeaths += 1;
       battle.focusId = pickFocusTarget(battle.units, null);
@@ -107,11 +116,30 @@ function awardXp(battle, unit, amount) {
   if (gains && unit.side === 'player') {
     const parts = Object.keys(gains).map((s) => `${s.toUpperCase()}+1`);
     battle.stats.levelUps.push(unit.name);
-    view.levelUpBanner = { text: `${unit.name} reached Lv${unit.level}${parts.length ? ` — ${parts.join(', ')}` : ''}`, life: 2.4 };
-    pushLog(battle, `${unit.name} levels up to Lv${unit.level}! ${parts.join(', ')}`);
+    const promoNote = unit.promotionReady ? ' — PROMOTION READY at deploy!' : '';
+    view.levelUpBanner = { text: `${unit.name} reached Lv${unit.level}${parts.length ? ` — ${parts.join(', ')}` : ''}${promoNote}`, life: 2.6 };
+    pushLog(battle, `${unit.name} levels up to Lv${unit.level}! ${parts.join(', ')}${promoNote}`);
+    recordReplayEvent(battle, `${unit.name} reaches Lv${unit.level}${unit.promotionReady ? ' — promotion ready!' : ''}`);
     sfx.level();
   }
   return gains;
+}
+
+function applyBreakEvents(battle, attacker, events) {
+  for (const ev of events) {
+    if (ev.type === 'breakHit') {
+      addFloat(battle, ev.x, ev.y, `-${ev.dmg} STONE`, '#ffd94d');
+      view.flash = { x: ev.x, y: ev.y, alpha: 0.4 };
+      pushLog(battle, `${attacker.name} batters the ${ev.name.toLowerCase()} for ${ev.dmg} (${ev.hp} HP left).`);
+      sfx.hit();
+    } else if (ev.type === 'breakDown') {
+      addFloat(battle, ev.x, ev.y, `${ev.name.toUpperCase()} FALLS!`, '#f2c14e');
+      pushLog(battle, `The ${ev.name.toLowerCase()} falls — ${ev.becomes === 'W' ? 'the river takes the span!' : 'rubble where the wall stood!'}`);
+      recordReplayEvent(battle, `${attacker.name} breaks the ${ev.name.toLowerCase()} down!`);
+      battle.stats.breaks = (battle.stats.breaks || 0) + 1;
+      sfx.crit();
+    }
+  }
 }
 
 function finishUnitTurn(battle, unit) {
@@ -175,18 +203,42 @@ const hooks = {
     const battle = view.battle;
     battle.mode = 'select';
     battle.forecastTargetId = null;
+    battle.breakTarget = null;
     const events = resolveCombat(battle.map, battle.units, battle.rng, attacker, defender, battle.bonds);
     const killed = applyCombatEvents(battle, attacker, defender, events);
-    const xpScale = battle.campaign.difficulty === 'hard' ? 1.2 : 1;
+    const xpScale = (battle.campaign.difficulty === 'hard' ? 1.2 : 1) * ngPlusXpScale(battle.campaign);
     if (attacker.alive) awardXp(battle, attacker, Math.round(xpForCombat(attacker, defender, killed) * xpScale));
     if (defender.alive && defender.side === 'player') awardXp(battle, defender, Math.round(8 * xpScale));
     const bondUp = grantBondPoints(battle, attacker, killed);
     if (bondUp) {
       pushLog(battle, `Bond deepens: ${attacker.name} & ${bondUp.partner} reach rank ${bondUp.rank}!`);
+      recordReplayEvent(battle, `${attacker.name} & ${bondUp.partner} reach bond rank ${bondUp.rank}.`);
       addFloat(battle, attacker.x, attacker.y, `BOND ${bondUp.rank}!`, '#f2c14e');
       sfx.level();
     }
     finishUnitTurn(battle, attacker);
+  },
+  breakStructure(unit, x, y) {
+    const battle = view.battle;
+    battle.mode = 'select';
+    battle.breakTarget = null;
+    const events = attackBreakable(battle.map, battle.units, unit, x, y);
+    applyBreakEvents(battle, unit, events);
+    if (events.length) awardXp(battle, unit, 10);
+    finishUnitTurn(battle, unit);
+  },
+  promote(unitId) {
+    const result = promoteHero(view.campaign, unitId);
+    if (!result) return;
+    const member = view.campaign.roster.find((u) => u.id === unitId);
+    view.levelUpBanner = { text: `${member.name}: ${result.from} → ${result.to}!`, life: 3 };
+    announce(`${member.name} promoted to ${result.to}!`);
+    sfx.level();
+  },
+  promoteFirst() {
+    const eligible = view.campaign.roster.find((u) => canPromote(u));
+    if (eligible) hooks.promote(eligible.id);
+    else announce('No hero is ready to promote yet (Lv5).');
   },
   heal(healer, ally) {
     const battle = view.battle;
@@ -195,6 +247,12 @@ const hooks = {
     battle.stats.heals += amount;
     addFloat(battle, ally.x, ally.y, `+${amount}`, '#7ee787');
     pushLog(battle, `${healer.name} mends ${ally.name} (+${amount} HP).`);
+    for (const splash of radianceSplash(battle.units, healer, ally)) {
+      splash.unit.hp += splash.amount;
+      battle.stats.heals += splash.amount;
+      addFloat(battle, splash.unit.x, splash.unit.y, `+${splash.amount}`, '#7ee787');
+      pushLog(battle, `Radiance mends ${splash.unit.name} (+${splash.amount} HP).`);
+    }
     sfx.heal();
     if (healer.skillArmed) healer.skillArmed = false;
     awardXp(battle, healer, 16);
@@ -215,12 +273,33 @@ const hooks = {
     if (id === 'campaign') {
       view.campaign = newCampaign(20261213, view.campaign.permadeath, view.campaign.difficulty);
       view.deployMapIndex = 0;
+      view.replayIndex = null;
       view.screen = 'deploy';
       sfx.phase();
       return;
     }
+    if (id === 'ngplus') {
+      view.campaign = newGamePlus(view.campaign);
+      view.deployMapIndex = 0;
+      view.replayIndex = null;
+      view.screen = 'deploy';
+      announce(`New Game+ ${view.campaign.ngPlus}: levels, bonds and promotions carried over. Foes are stronger.`);
+      sfx.phase();
+      return;
+    }
+    if (id === 'replay-prev' || id === 'replay-next' || id === 'replay-live') {
+      if (!battle || !battle.history.length) return;
+      if (id === 'replay-live') view.replayIndex = null;
+      else {
+        const cur = view.replayIndex === null ? battle.history.length - 1 : view.replayIndex;
+        view.replayIndex = Math.max(0, Math.min(battle.history.length - 1, cur + (id === 'replay-next' ? 1 : -1)));
+      }
+      sfx.select();
+      return;
+    }
     if (id === 'begin') {
       view.battle = startBattle(view.campaign, view.deployMapIndex);
+      view.replayIndex = null;
       view.screen = 'battle';
       sfx.phase();
       announce(`${view.battle.map.name}. ${view.battle.map.objectiveText}`);
@@ -319,7 +398,7 @@ function runEnemyStep() {
   if (!unit.alive) { view.enemyTimer = 0.15; return; }
   battle.enemyActiveId = unit.id;
   battle.cursor = { x: unit.x, y: unit.y };
-  if (unit.cooldown <= 0 && (unit.cls === 'armor' || unit.cls === 'boss') && unit.hp < unit.maxHp * 0.6) armSkill(battle, unit);
+  if (unit.cooldown <= 0 && (baseClassOf(unit.cls) === 'armor' || unit.cls === 'boss') && unit.hp < unit.maxHp * 0.6) armSkill(battle, unit);
   const plan = planEnemyTurn(battle.map, battle.units, unit, battle.focusId, { hard: battle.campaign.difficulty === 'hard', bonds: battle.bonds });
   const act = () => {
     if (plan.type === 'attack') {
@@ -328,14 +407,19 @@ function runEnemyStep() {
         // Enemies use their skills too: dives after a long flight, drains
         // and novas on the strike, ripostes when holding ground.
         if (unit.cooldown <= 0) {
-          if (unit.cls === 'pegasus' && unit.movedTiles >= 4) armSkill(battle, unit);
-          else if (unit.cls === 'darkmage' || unit.cls === 'mage') armSkill(battle, unit);
-          else if (unit.cls === 'blade') armSkill(battle, unit);
+          const base = baseClassOf(unit.cls);
+          if (base === 'pegasus' && unit.movedTiles >= 4) armSkill(battle, unit);
+          else if (base === 'darkmage' || base === 'mage') armSkill(battle, unit);
+          else if (base === 'blade') armSkill(battle, unit);
+          else if (base === 'archer') armSkill(battle, unit);
         }
         const events = resolveCombat(battle.map, battle.units, battle.rng, unit, target, battle.bonds);
         applyCombatEvents(battle, unit, target, events);
         battle.focusId = target.alive ? target.id : pickFocusTarget(battle.units, null);
       }
+    } else if (plan.type === 'break') {
+      const events = attackBreakable(battle.map, battle.units, unit, plan.breakX, plan.breakY);
+      applyBreakEvents(battle, unit, events);
     } else if (plan.type === 'heal') {
       const target = unitById(battle, plan.targetId);
       if (target && target.alive) {
@@ -343,10 +427,17 @@ function runEnemyStep() {
         target.hp += amount;
         addFloat(battle, target.x, target.y, `+${amount}`, '#7ee787');
         pushLog(battle, `${unit.name} mends ${target.name} (+${amount} HP).`);
+        for (const splash of radianceSplash(battle.units, unit, target)) {
+          splash.unit.hp += splash.amount;
+          addFloat(battle, splash.unit.x, splash.unit.y, `+${splash.amount}`, '#7ee787');
+        }
+        if (unit.skillArmed) unit.skillArmed = false;
         sfx.heal();
       }
     } else if (plan.type === 'retreat') {
       pushLog(battle, `${unit.name} falls back to recover.`);
+    } else if (plan.type === 'wait' && plan.ambush) {
+      pushLog(battle, 'Something stirs in the dark…');
     }
     unit.acted = true;
     const result = afterAction(battle);

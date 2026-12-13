@@ -1,13 +1,17 @@
 // Mouse and keyboard input for Ember Banner. Clicks select units, preview
-// paths, move, open the damage forecast and confirm strikes; the keyboard
-// mirrors all of it (cursor keys, Tab to cycle, Enter to confirm, Esc to
-// undo a move before acting). This module decides what an input means and
-// calls hooks for anything animated; the rules stay in rules.js.
+// paths, move, open the damage forecast and confirm strikes; siege walls
+// and bridges open their own battering forecast; deploy cards carry gold
+// promotion badges; the victory replay scrubs with , and . keys. The
+// keyboard mirrors all of it (cursor keys, Tab to cycle, Enter to
+// confirm, Esc to undo a move before acting). This module decides what
+// an input means and calls hooks for anything animated; rules stay in
+// rules.js.
 
-import { pixelToTile, computeButtons, deployCardRects } from './render.js';
-import { reachableTiles, canAttackFrom, unitAt, key } from './rules.js';
+import { pixelToTile, computeButtons, deployCardRects, promoRects } from './render.js';
+import { reachableTiles, canAttackFrom, forecastBreakable, unitAt, key } from './rules.js';
 import { unitById } from './state.js';
 import { classOf } from './classes.js';
+import { breakableAt } from './maps.js';
 import { sfx } from './audio.js';
 
 export function selectedUnit(battle) {
@@ -19,6 +23,7 @@ export function selectUnit(battle, unit) {
   battle.cursor = { x: unit.x, y: unit.y };
   battle.mode = 'move';
   battle.forecastTargetId = null;
+  battle.breakTarget = null;
   sfx.select();
 }
 
@@ -26,6 +31,7 @@ export function deselect(battle) {
   battle.selectedId = null;
   battle.mode = 'select';
   battle.forecastTargetId = null;
+  battle.breakTarget = null;
 }
 
 export function cycleUnit(battle, dir = 1) {
@@ -37,7 +43,7 @@ export function cycleUnit(battle, dir = 1) {
 }
 
 function targetsInRange(battle, unit, side) {
-  return battle.units.filter((u) => u.alive && u.side === side && u !== unit && canAttackFrom(unit, unit.x, unit.y, u));
+  return battle.units.filter((u) => u.alive && u.side === side && u !== unit && canAttackFrom(unit, unit.x, unit.y, u, battle.map));
 }
 
 // One click on a board tile, interpreted against the current mode.
@@ -50,6 +56,10 @@ export function clickTile(view, hooks, tile) {
   const unit = selectedUnit(battle);
 
   if (battle.mode === 'forecast' && unit) {
+    if (battle.breakTarget && tile.x === battle.breakTarget.x && tile.y === battle.breakTarget.y) {
+      hooks.breakStructure(unit, tile.x, tile.y);
+      return true;
+    }
     const target = unitById(battle, battle.forecastTargetId);
     if (clicked && target && clicked.id === target.id) {
       hooks.attack(unit, target);
@@ -57,6 +67,7 @@ export function clickTile(view, hooks, tile) {
     }
     battle.mode = battle.undo ? 'moved' : 'move';
     battle.forecastTargetId = null;
+    battle.breakTarget = null;
     return true;
   }
 
@@ -70,16 +81,47 @@ export function clickTile(view, hooks, tile) {
 
   if (unit.acted) { deselect(battle); return true; }
 
-  // Healer: clicking a wounded ally in staff range heals at once.
-  if (unit.cls === 'healer' && clicked && clicked.side === 'player' && clicked !== unit && clicked.hp < clicked.maxHp
-      && canAttackFrom(unit, unit.x, unit.y, clicked)) {
+  // Healer (or bishop): clicking a wounded ally in staff range heals.
+  if (classOf(unit).weapon === 'staff' && clicked && clicked.side === 'player' && clicked !== unit && clicked.hp < clicked.maxHp
+      && canAttackFrom(unit, unit.x, unit.y, clicked, battle.map)) {
     hooks.heal(unit, clicked);
     return true;
   }
 
+  // Siege structure: clicking a wall or bridge opens the battering
+  // forecast (walking into range first when needed).
+  const structure = breakableAt(battle.map, tile.x, tile.y);
+  if (structure && classOf(unit).weapon !== 'staff') {
+    const here = forecastBreakable(battle.map, battle.units, unit, tile.x, tile.y);
+    if (here && here.inRange) {
+      battle.breakTarget = { x: tile.x, y: tile.y };
+      battle.forecastTargetId = null;
+      battle.mode = 'forecast';
+      sfx.select();
+      return true;
+    }
+    if (battle.mode === 'move') {
+      const reach = reachableTiles(battle.map, battle.units, unit);
+      let bestEntry = null;
+      for (const entry of reach.values()) {
+        const end = entry.path[entry.path.length - 1];
+        const fc = forecastBreakable(battle.map, battle.units, unit, tile.x, tile.y, end.x, end.y);
+        if (fc && fc.inRange && (!bestEntry || entry.cost < bestEntry.cost)) bestEntry = entry;
+      }
+      if (bestEntry) {
+        hooks.moveUnit(unit, bestEntry.path, () => {
+          battle.breakTarget = { x: tile.x, y: tile.y };
+          battle.mode = 'forecast';
+        });
+        return true;
+      }
+    }
+  }
+
   // Enemy in range from where the unit stands: open the forecast.
-  if (clicked && clicked.side === 'enemy' && canAttackFrom(unit, unit.x, unit.y, clicked)) {
+  if (clicked && clicked.side === 'enemy' && canAttackFrom(unit, unit.x, unit.y, clicked, battle.map)) {
     battle.forecastTargetId = clicked.id;
+    battle.breakTarget = null;
     battle.mode = 'forecast';
     sfx.select();
     return true;
@@ -91,7 +133,7 @@ export function clickTile(view, hooks, tile) {
     let bestEntry = null;
     for (const entry of reach.values()) {
       const end = entry.path[entry.path.length - 1];
-      if (canAttackFrom(unit, end.x, end.y, clicked)) {
+      if (canAttackFrom(unit, end.x, end.y, clicked, battle.map)) {
         if (!bestEntry || entry.cost < bestEntry.cost) bestEntry = entry;
       }
     }
@@ -137,6 +179,7 @@ export function undoMove(battle) {
   battle.undo = null;
   battle.mode = 'move';
   battle.forecastTargetId = null;
+  battle.breakTarget = null;
   sfx.move();
   return true;
 }
@@ -148,10 +191,17 @@ export function handleKey(view, hooks, event) {
   if (k === 'm' || k === 'M') { sfx.toggleMute(); return true; }
   if (view.screen === 'title' && (k === 'd' || k === 'D')) { hooks.button('difficulty'); return true; }
   if (view.screen === 'title' && k === 'Enter') { hooks.button('campaign'); return true; }
-  if (view.screen === 'summary' && k === 'Enter') { hooks.button('next'); return true; }
+  if (view.screen === 'summary') {
+    if (k === 'Enter') { hooks.button('next'); return true; }
+    if (k === ',' || k === 'ArrowLeft') { hooks.button('replay-prev'); return true; }
+    if (k === '.' || k === 'ArrowRight') { hooks.button('replay-next'); return true; }
+    if (k === 'l' || k === 'L') { hooks.button('replay-live'); return true; }
+    return false;
+  }
   if (view.screen === 'deploy') {
     if (k === 'Enter') { hooks.button('begin'); return true; }
     if (k === 'Escape') { hooks.button('back'); return true; }
+    if (k === 'r' || k === 'R') { hooks.promoteFirst(); return true; }
     const idx = Number.parseInt(k, 10) - 1;
     if (idx >= 0 && idx < view.campaign.roster.length) {
       hooks.deployToggle(view.campaign.roster[idx].id);
@@ -175,6 +225,7 @@ export function handleKey(view, hooks, event) {
   if (k === 'Enter') {
     if (battle.mode === 'forecast') {
       const unit = selectedUnit(battle);
+      if (unit && battle.breakTarget) { hooks.breakStructure(unit, battle.breakTarget.x, battle.breakTarget.y); return true; }
       const target = unitById(battle, battle.forecastTargetId);
       if (unit && target) hooks.attack(unit, target);
       return true;
@@ -183,7 +234,7 @@ export function handleKey(view, hooks, event) {
   }
   if (k === 'Escape') {
     if (view.help) { view.help = false; return true; }
-    if (battle.mode === 'forecast') { battle.mode = battle.undo ? 'moved' : 'move'; battle.forecastTargetId = null; return true; }
+    if (battle.mode === 'forecast') { battle.mode = battle.undo ? 'moved' : 'move'; battle.forecastTargetId = null; battle.breakTarget = null; return true; }
     if (undoMove(battle)) return true;
     deselect(battle);
     return true;
@@ -219,6 +270,13 @@ export function attachInput(canvas, view, hooks) {
       }
     }
     if (view.screen === 'deploy') {
+      // Promotion badges sit on top of their cards: test them first.
+      for (const badge of promoRects(view)) {
+        if (p.x >= badge.x && p.x <= badge.x + badge.w && p.y >= badge.y && p.y <= badge.y + badge.h) {
+          hooks.promote(badge.id);
+          return;
+        }
+      }
       for (const rect of deployCardRects(view)) {
         if (p.x >= rect.x && p.x <= rect.x + rect.w && p.y >= rect.y && p.y <= rect.y + rect.h) {
           hooks.deployToggle(rect.id);
