@@ -4,7 +4,7 @@
 // undo a move before acting). This module decides what an input means and
 // calls hooks for anything animated; the rules stay in rules.js.
 
-import { pixelToTile, computeButtons } from './render.js';
+import { pixelToTile, computeButtons, deployCardRects } from './render.js';
 import { reachableTiles, canAttackFrom, unitAt, key } from './rules.js';
 import { unitById } from './state.js';
 import { classOf } from './classes.js';
@@ -146,6 +146,19 @@ export function handleKey(view, hooks, event) {
   const k = event.key;
   if (k === 'h' || k === 'H') { view.help = !view.help; return true; }
   if (k === 'm' || k === 'M') { sfx.toggleMute(); return true; }
+  if (view.screen === 'title' && (k === 'd' || k === 'D')) { hooks.button('difficulty'); return true; }
+  if (view.screen === 'title' && k === 'Enter') { hooks.button('campaign'); return true; }
+  if (view.screen === 'summary' && k === 'Enter') { hooks.button('next'); return true; }
+  if (view.screen === 'deploy') {
+    if (k === 'Enter') { hooks.button('begin'); return true; }
+    if (k === 'Escape') { hooks.button('back'); return true; }
+    const idx = Number.parseInt(k, 10) - 1;
+    if (idx >= 0 && idx < view.campaign.roster.length) {
+      hooks.deployToggle(view.campaign.roster[idx].id);
+      return true;
+    }
+    return false;
+  }
   if (view.screen !== 'battle' || !battle) return false;
   const cursor = battle.cursor;
   const moves = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0], w: [0, -1], s: [0, 1], a: [-1, 0], d: [1, 0] };
@@ -204,6 +217,15 @@ export function attachInput(canvas, view, hooks) {
         hooks.button(b.id);
         return;
       }
+    }
+    if (view.screen === 'deploy') {
+      for (const rect of deployCardRects(view)) {
+        if (p.x >= rect.x && p.x <= rect.x + rect.w && p.y >= rect.y && p.y <= rect.y + rect.h) {
+          hooks.deployToggle(rect.id);
+          return;
+        }
+      }
+      return;
     }
     if (view.screen !== 'battle') return;
     const tile = pixelToTile(p.x, p.y);

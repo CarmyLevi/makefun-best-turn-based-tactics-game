@@ -5,7 +5,8 @@
 
 import { draw, VIEW_W, VIEW_H } from './render.js';
 import { attachInput, deselect, undoMove, selectedUnit } from './input.js';
-import { newCampaign, startBattle, beginPhase, endPlayerPhase, endEnemyPhase, afterAction, pushLog, unitById, armSkill, saveGame, loadGame } from './state.js';
+import { newCampaign, startBattle, beginPhase, endPlayerPhase, endEnemyPhase, afterAction, pushLog, unitById, armSkill, saveGame, loadGame, grantBondPoints, deployedRoster } from './state.js';
+import { MAPS } from './maps.js';
 import { resolveCombat, grantXp, xpForCombat, healAmount } from './rules.js';
 import { planEnemyTurn, pickFocusTarget } from './ai.js';
 import { classOf } from './classes.js';
@@ -33,6 +34,7 @@ const view = {
   levelUpBanner: null,
   enemyTimer: 0,
   enemyQueue: [],
+  deployMapIndex: 0,
 };
 
 if (shot) {
@@ -42,6 +44,7 @@ if (shot) {
   view.screen = staged.screen;
   view.flash = staged.flash || null;
   view.showThreat = Boolean(staged.showThreat);
+  view.deployMapIndex = staged.deployMapIndex || 0;
 } else {
   view.battle = startBattle(view.campaign, 0);
 }
@@ -77,11 +80,22 @@ function applyCombatEvents(battle, attacker, defender, events) {
       addFloat(battle, ev.x, ev.y, `-${ev.dmg}`, '#ff9d45');
       const to = unitById(battle, ev.to);
       pushLog(battle, `Ember Nova splashes ${to.name} for ${ev.dmg}.`);
+    } else if (ev.type === 'drain') {
+      addFloat(battle, ev.x, ev.y, `+${ev.dmg} DRAIN`, '#b07dff');
+      const to = unitById(battle, ev.to);
+      pushLog(battle, `Hex Drain restores ${ev.dmg} HP to ${to.name}.`);
+      sfx.heal();
+    } else if (ev.type === 'phase2') {
+      addFloat(battle, ev.x, ev.y, 'MALACHAR ENRAGED!', '#ff9d45');
+      pushLog(battle, 'Malachar enrages! +3 ATK, +2 SPD, +10 crit — he will not retreat.');
+      announce('Malachar enraged!');
+      sfx.crit();
     } else if (ev.type === 'death') {
       const to = unitById(battle, ev.to);
       sfx.death();
       pushLog(battle, `${to.name} falls!`);
       if (to.side === 'enemy') { battle.stats.kills += 1; killed = true; }
+      if (to.side === 'player') battle.stats.playerDeaths += 1;
       battle.focusId = pickFocusTarget(battle.units, null);
     }
   }
@@ -134,6 +148,23 @@ function animatePath(unit, path, done) {
 }
 
 const hooks = {
+  deployToggle(unitId) {
+    const campaign = view.campaign;
+    const unit = campaign.roster.find((u) => u.id === unitId);
+    if (!unit || !unit.alive) return;
+    const map = MAPS[view.deployMapIndex || 0];
+    const limit = map.deployLimit || 6;
+    if (!campaign.deployed) campaign.deployed = [];
+    if (campaign.deployed.includes(unitId)) {
+      campaign.deployed = campaign.deployed.filter((id) => id !== unitId);
+    } else if (deployedRoster(campaign, map).length < limit) {
+      campaign.deployed.push(unitId);
+    } else {
+      announce(`Squad full (${limit}). Bench someone first.`);
+      return;
+    }
+    sfx.select();
+  },
   moveUnit(unit, path, done) {
     const battle = view.battle;
     battle.undo = { x: unit.x, y: unit.y };
@@ -144,10 +175,17 @@ const hooks = {
     const battle = view.battle;
     battle.mode = 'select';
     battle.forecastTargetId = null;
-    const events = resolveCombat(battle.map, battle.units, battle.rng, attacker, defender);
+    const events = resolveCombat(battle.map, battle.units, battle.rng, attacker, defender, battle.bonds);
     const killed = applyCombatEvents(battle, attacker, defender, events);
-    if (attacker.alive) awardXp(battle, attacker, xpForCombat(attacker, defender, killed));
-    if (defender.alive && defender.side === 'player') awardXp(battle, defender, 8);
+    const xpScale = battle.campaign.difficulty === 'hard' ? 1.2 : 1;
+    if (attacker.alive) awardXp(battle, attacker, Math.round(xpForCombat(attacker, defender, killed) * xpScale));
+    if (defender.alive && defender.side === 'player') awardXp(battle, defender, Math.round(8 * xpScale));
+    const bondUp = grantBondPoints(battle, attacker, killed);
+    if (bondUp) {
+      pushLog(battle, `Bond deepens: ${attacker.name} & ${bondUp.partner} reach rank ${bondUp.rank}!`);
+      addFloat(battle, attacker.x, attacker.y, `BOND ${bondUp.rank}!`, '#f2c14e');
+      sfx.level();
+    }
     finishUnitTurn(battle, attacker);
   },
   heal(healer, ally) {
@@ -175,16 +213,32 @@ const hooks = {
       return;
     }
     if (id === 'campaign') {
-      view.campaign = newCampaign(20261213, view.campaign.permadeath);
-      view.battle = startBattle(view.campaign, 0);
+      view.campaign = newCampaign(20261213, view.campaign.permadeath, view.campaign.difficulty);
+      view.deployMapIndex = 0;
+      view.screen = 'deploy';
+      sfx.phase();
+      return;
+    }
+    if (id === 'begin') {
+      view.battle = startBattle(view.campaign, view.deployMapIndex);
       view.screen = 'battle';
       sfx.phase();
+      announce(`${view.battle.map.name}. ${view.battle.map.objectiveText}`);
+      return;
+    }
+    if (id === 'back') {
+      view.screen = 'title';
       return;
     }
     if (id === 'skirmish') {
       view.battle = startBattle(view.campaign, 0, seedFromText(`skirmish-${Date.now() % 100000}`));
       view.screen = 'battle';
       sfx.phase();
+      return;
+    }
+    if (id === 'difficulty') {
+      view.campaign.difficulty = view.campaign.difficulty === 'hard' ? 'normal' : 'hard';
+      announce(`Difficulty: ${view.campaign.difficulty === 'hard' ? 'Hard' : 'Normal'}.`);
       return;
     }
     if (id === 'permadeath') {
@@ -201,9 +255,9 @@ const hooks = {
       return;
     }
     if (id === 'next') {
-      if (battle && battle.result === 'victory' && !battle.skirmish && battle.mapIndex < 2) {
-        view.battle = startBattle(view.campaign, battle.mapIndex + 1);
-        view.screen = 'battle';
+      if (battle && battle.result === 'victory' && !battle.skirmish && battle.mapIndex < MAPS.length - 1) {
+        view.deployMapIndex = battle.mapIndex + 1;
+        view.screen = 'deploy';
         sfx.phase();
       } else {
         view.screen = 'title';
@@ -234,6 +288,12 @@ function startEnemyPhase() {
   if (!battle || battle.result) return;
   deselect(battle);
   endPlayerPhase(battle);
+  if (battle.result) {
+    // Phase-start upkeep (lava) can end the battle before the enemy moves.
+    view.screen = 'summary';
+    if (battle.result === 'victory') sfx.victory(); else sfx.defeat();
+    return;
+  }
   sfx.phase();
   announce('Enemy phase.');
   view.enemyQueue = battle.units.filter((u) => u.alive && u.side === 'enemy')
@@ -260,12 +320,19 @@ function runEnemyStep() {
   battle.enemyActiveId = unit.id;
   battle.cursor = { x: unit.x, y: unit.y };
   if (unit.cooldown <= 0 && (unit.cls === 'armor' || unit.cls === 'boss') && unit.hp < unit.maxHp * 0.6) armSkill(battle, unit);
-  const plan = planEnemyTurn(battle.map, battle.units, unit, battle.focusId);
+  const plan = planEnemyTurn(battle.map, battle.units, unit, battle.focusId, { hard: battle.campaign.difficulty === 'hard', bonds: battle.bonds });
   const act = () => {
     if (plan.type === 'attack') {
       const target = unitById(battle, plan.targetId);
       if (target && target.alive) {
-        const events = resolveCombat(battle.map, battle.units, battle.rng, unit, target);
+        // Enemies use their skills too: dives after a long flight, drains
+        // and novas on the strike, ripostes when holding ground.
+        if (unit.cooldown <= 0) {
+          if (unit.cls === 'pegasus' && unit.movedTiles >= 4) armSkill(battle, unit);
+          else if (unit.cls === 'darkmage' || unit.cls === 'mage') armSkill(battle, unit);
+          else if (unit.cls === 'blade') armSkill(battle, unit);
+        }
+        const events = resolveCombat(battle.map, battle.units, battle.rng, unit, target, battle.bonds);
         applyCombatEvents(battle, unit, target, events);
         battle.focusId = target.alive ? target.id : pickFocusTarget(battle.units, null);
       }
