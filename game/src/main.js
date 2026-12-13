@@ -1,0 +1,330 @@
+// Ember Banner bootstrap: builds the view, runs the render loop, animates
+// movement along real paths, resolves combat through rules.js, sequences
+// the enemy phase one AI plan at a time, and routes buttons. Screenshot
+// mode (?shot=cover|enemy|roster|victory) stages a frozen real frame.
+
+import { draw, VIEW_W, VIEW_H } from './render.js';
+import { attachInput, deselect, undoMove, selectedUnit } from './input.js';
+import { newCampaign, startBattle, beginPhase, endPlayerPhase, endEnemyPhase, afterAction, pushLog, unitById, armSkill, saveGame, loadGame } from './state.js';
+import { resolveCombat, grantXp, xpForCombat, healAmount } from './rules.js';
+import { planEnemyTurn, pickFocusTarget } from './ai.js';
+import { classOf } from './classes.js';
+import { sfx } from './audio.js';
+import { stageShot } from './shots.js';
+import { seedFromText } from './rng.js';
+
+const canvas = document.getElementById('game');
+canvas.width = VIEW_W;
+canvas.height = VIEW_H;
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+
+const view = {
+  campaign: newCampaign(20261213, false),
+  battle: null,
+  screen: 'title',
+  help: false,
+  hover: null,
+  animating: false,
+  flash: null,
+  levelUpBanner: null,
+  enemyTimer: 0,
+  enemyQueue: [],
+};
+
+if (shot) {
+  const staged = stageShot(shot);
+  view.campaign = staged.campaign;
+  view.battle = staged.battle;
+  view.screen = staged.screen;
+  view.flash = staged.flash || null;
+  view.showThreat = Boolean(staged.showThreat);
+} else {
+  view.battle = startBattle(view.campaign, 0);
+}
+
+function announce(text) {
+  if (statusEl) statusEl.textContent = text;
+}
+
+function addFloat(battle, x, y, text, color) {
+  battle.floats.push({ x, y, text, color, age: 0, life: 1.5 });
+}
+
+function applyCombatEvents(battle, attacker, defender, events) {
+  let killed = false;
+  for (const ev of events) {
+    if (ev.type === 'hit' || ev.type === 'crit') {
+      addFloat(battle, ev.x, ev.y, ev.type === 'crit' ? `CRIT ${ev.dmg}!` : `-${ev.dmg}`, ev.type === 'crit' ? '#f2c14e' : '#ff7b72');
+      view.flash = { x: ev.x, y: ev.y, alpha: 0.5 };
+      if (ev.type === 'crit') sfx.crit(); else sfx.hit();
+      const from = unitById(battle, ev.from);
+      const to = unitById(battle, ev.to);
+      pushLog(battle, `${from.name} ${ev.counter ? 'counters' : 'hits'} ${to.name} for ${ev.dmg}${ev.type === 'crit' ? ' — CRITICAL!' : '.'}`);
+      if (attacker.side === 'player' && !ev.counter) battle.stats.damageDealt += ev.dmg;
+      if (defender.side === 'player' && ev.counter) battle.stats.damageDealt += ev.dmg;
+      if (to.side === 'player') battle.stats.damageTaken += ev.dmg;
+    } else if (ev.type === 'miss') {
+      addFloat(battle, ev.x, ev.y, 'MISS', '#9aa5b5');
+      sfx.miss();
+      const from = unitById(battle, ev.from);
+      const to = unitById(battle, ev.to);
+      pushLog(battle, `${from.name} attacks ${to.name}… MISS (${ev.reason}).`);
+    } else if (ev.type === 'splash') {
+      addFloat(battle, ev.x, ev.y, `-${ev.dmg}`, '#ff9d45');
+      const to = unitById(battle, ev.to);
+      pushLog(battle, `Ember Nova splashes ${to.name} for ${ev.dmg}.`);
+    } else if (ev.type === 'death') {
+      const to = unitById(battle, ev.to);
+      sfx.death();
+      pushLog(battle, `${to.name} falls!`);
+      if (to.side === 'enemy') { battle.stats.kills += 1; killed = true; }
+      battle.focusId = pickFocusTarget(battle.units, null);
+    }
+  }
+  return killed;
+}
+
+function awardXp(battle, unit, amount) {
+  const gains = grantXp(battle.rng, unit, amount);
+  if (gains && unit.side === 'player') {
+    const parts = Object.keys(gains).map((s) => `${s.toUpperCase()}+1`);
+    battle.stats.levelUps.push(unit.name);
+    view.levelUpBanner = { text: `${unit.name} reached Lv${unit.level}${parts.length ? ` — ${parts.join(', ')}` : ''}`, life: 2.4 };
+    pushLog(battle, `${unit.name} levels up to Lv${unit.level}! ${parts.join(', ')}`);
+    sfx.level();
+  }
+  return gains;
+}
+
+function finishUnitTurn(battle, unit) {
+  unit.acted = true;
+  deselect(battle);
+  battle.undo = null;
+  const result = afterAction(battle);
+  if (result) {
+    view.screen = 'summary';
+    if (result === 'victory') sfx.victory(); else sfx.defeat();
+    announce(result === 'victory' ? 'Victory!' : 'Defeat.');
+    return;
+  }
+  const ready = battle.units.filter((u) => u.alive && u.side === 'player' && !u.acted);
+  if (battle.phase === 'player' && ready.length === 0) startEnemyPhase();
+}
+
+function animatePath(unit, path, done) {
+  if (!path || path.length <= 1) { done(); return; }
+  view.animating = true;
+  sfx.move();
+  let step = 1;
+  const timer = setInterval(() => {
+    unit.x = path[step].x;
+    unit.y = path[step].y;
+    view.battle.cursor = { x: unit.x, y: unit.y };
+    step += 1;
+    if (step >= path.length) {
+      clearInterval(timer);
+      view.animating = false;
+      done();
+    }
+  }, 90);
+}
+
+const hooks = {
+  moveUnit(unit, path, done) {
+    const battle = view.battle;
+    battle.undo = { x: unit.x, y: unit.y };
+    unit.movedTiles = path.length - 1;
+    animatePath(unit, path, () => { if (done) done(); });
+  },
+  attack(attacker, defender) {
+    const battle = view.battle;
+    battle.mode = 'select';
+    battle.forecastTargetId = null;
+    const events = resolveCombat(battle.map, battle.units, battle.rng, attacker, defender);
+    const killed = applyCombatEvents(battle, attacker, defender, events);
+    if (attacker.alive) awardXp(battle, attacker, xpForCombat(attacker, defender, killed));
+    if (defender.alive && defender.side === 'player') awardXp(battle, defender, 8);
+    finishUnitTurn(battle, attacker);
+  },
+  heal(healer, ally) {
+    const battle = view.battle;
+    const amount = Math.min(healAmount(healer), ally.maxHp - ally.hp);
+    ally.hp += amount;
+    battle.stats.heals += amount;
+    addFloat(battle, ally.x, ally.y, `+${amount}`, '#7ee787');
+    pushLog(battle, `${healer.name} mends ${ally.name} (+${amount} HP).`);
+    sfx.heal();
+    if (healer.skillArmed) healer.skillArmed = false;
+    awardXp(battle, healer, 16);
+    finishUnitTurn(battle, healer);
+  },
+  wait(unit) {
+    pushLog(view.battle, `${unit.name} waits.`);
+    finishUnitTurn(view.battle, unit);
+  },
+  button(id) {
+    const battle = view.battle;
+    if (id === 'help') { view.help = !view.help; return; }
+    if (id === 'save') {
+      const ok = saveGame(view.campaign, battle);
+      if (battle) pushLog(battle, ok ? 'Game saved.' : 'Save unavailable in this browser.');
+      return;
+    }
+    if (id === 'campaign') {
+      view.campaign = newCampaign(20261213, view.campaign.permadeath);
+      view.battle = startBattle(view.campaign, 0);
+      view.screen = 'battle';
+      sfx.phase();
+      return;
+    }
+    if (id === 'skirmish') {
+      view.battle = startBattle(view.campaign, 0, seedFromText(`skirmish-${Date.now() % 100000}`));
+      view.screen = 'battle';
+      sfx.phase();
+      return;
+    }
+    if (id === 'permadeath') {
+      view.campaign.permadeath = !view.campaign.permadeath;
+      return;
+    }
+    if (id === 'continue') {
+      const loaded = loadGame();
+      if (loaded && loaded.battle) {
+        view.campaign = loaded.campaign;
+        view.battle = loaded.battle;
+        view.screen = 'battle';
+      }
+      return;
+    }
+    if (id === 'next') {
+      if (battle && battle.result === 'victory' && !battle.skirmish && battle.mapIndex < 2) {
+        view.battle = startBattle(view.campaign, battle.mapIndex + 1);
+        view.screen = 'battle';
+        sfx.phase();
+      } else {
+        view.screen = 'title';
+      }
+      return;
+    }
+    if (!battle || battle.phase !== 'player' || view.animating) return;
+    if (id === 'end') startEnemyPhase();
+    if (id === 'undo') undoMove(battle);
+    if (id === 'wait') {
+      const unit = selectedUnit(battle);
+      if (unit) hooks.wait(unit);
+    }
+    if (id === 'skill') {
+      const unit = selectedUnit(battle);
+      if (unit && armSkill(battle, unit)) {
+        sfx.skill();
+        announce(`${unit.name} arms ${classOf(unit).skill.name}.`);
+      } else if (unit) {
+        pushLog(battle, `${unit.name}'s skill is not ready yet.`);
+      }
+    }
+  },
+};
+
+function startEnemyPhase() {
+  const battle = view.battle;
+  if (!battle || battle.result) return;
+  deselect(battle);
+  endPlayerPhase(battle);
+  sfx.phase();
+  announce('Enemy phase.');
+  view.enemyQueue = battle.units.filter((u) => u.alive && u.side === 'enemy')
+    .sort((a, b) => b.spd - a.spd);
+  view.enemyTimer = 0.55;
+}
+
+function runEnemyStep() {
+  const battle = view.battle;
+  const unit = view.enemyQueue.shift();
+  if (!unit) {
+    endEnemyPhase(battle);
+    battle.enemyActiveId = null;
+    if (battle.result) {
+      view.screen = 'summary';
+      if (battle.result === 'victory') sfx.victory(); else sfx.defeat();
+    } else {
+      sfx.phase();
+      announce(`Turn ${battle.turn}. Your move.`);
+    }
+    return;
+  }
+  if (!unit.alive) { view.enemyTimer = 0.15; return; }
+  battle.enemyActiveId = unit.id;
+  battle.cursor = { x: unit.x, y: unit.y };
+  if (unit.cooldown <= 0 && (unit.cls === 'armor' || unit.cls === 'boss') && unit.hp < unit.maxHp * 0.6) armSkill(battle, unit);
+  const plan = planEnemyTurn(battle.map, battle.units, unit, battle.focusId);
+  const act = () => {
+    if (plan.type === 'attack') {
+      const target = unitById(battle, plan.targetId);
+      if (target && target.alive) {
+        const events = resolveCombat(battle.map, battle.units, battle.rng, unit, target);
+        applyCombatEvents(battle, unit, target, events);
+        battle.focusId = target.alive ? target.id : pickFocusTarget(battle.units, null);
+      }
+    } else if (plan.type === 'heal') {
+      const target = unitById(battle, plan.targetId);
+      if (target && target.alive) {
+        const amount = Math.min(healAmount(unit), target.maxHp - target.hp);
+        target.hp += amount;
+        addFloat(battle, target.x, target.y, `+${amount}`, '#7ee787');
+        pushLog(battle, `${unit.name} mends ${target.name} (+${amount} HP).`);
+        sfx.heal();
+      }
+    } else if (plan.type === 'retreat') {
+      pushLog(battle, `${unit.name} falls back to recover.`);
+    }
+    unit.acted = true;
+    const result = afterAction(battle);
+    if (result) {
+      view.enemyQueue = [];
+      view.screen = 'summary';
+      if (result === 'victory') sfx.victory(); else sfx.defeat();
+      return;
+    }
+    view.enemyTimer = 0.7;
+  };
+  if (plan.path && plan.path.length > 1) {
+    unit.movedTiles = plan.path.length - 1;
+    animatePath(unit, plan.path, act);
+  } else {
+    view.enemyTimer = 0.25;
+    act();
+  }
+}
+
+let lastTime = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  const battle = view.battle;
+  if (battle) {
+    for (const f of battle.floats) f.age += dt;
+    battle.floats = battle.floats.filter((f) => f.age < f.life);
+  }
+  if (view.flash) {
+    view.flash.alpha -= dt * 1.6;
+    if (view.flash.alpha <= 0) view.flash = null;
+  }
+  if (view.levelUpBanner) {
+    view.levelUpBanner.life -= dt;
+    if (view.levelUpBanner.life <= 0) view.levelUpBanner = null;
+  }
+  if (battle && battle.phase === 'enemy' && !battle.result && !view.animating && !shot) {
+    view.enemyTimer -= dt;
+    if (view.enemyTimer <= 0) runEnemyStep();
+  }
+  draw(ctx, view, now / 1000);
+  requestAnimationFrame(frame);
+}
+
+attachInput(canvas, view, hooks);
+announce('Ember Banner. Start the campaign or a skirmish.');
+requestAnimationFrame(frame);
