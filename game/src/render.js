@@ -1,15 +1,21 @@
 // Canvas rendering for Ember Banner: the board with terrain art (castle
-// walls that crack as they take damage, ballistae, rubble), range
-// overlays that never hide the tiles beneath, night fog-of-war that hides
-// unseen foes, procedurally drawn unit silhouettes per class with gold
-// tier-2 trim, the turn-order panel, the damage forecast card (tier-2
-// skills, ballista fire and wall forecasts named), battle log, and the
-// title / deploy-with-promotion / help / victory-with-replay screens.
-// One 1280x800 canvas, everything drawn from state each frame.
+// walls that crack as they take damage, ballistae, rubble, terraced
+// elevation with cliff shading and height pips, emberglass sheets that
+// crack and shatter), range overlays that never hide the tiles beneath,
+// red enemy intent arrows telegraphing every foe's next-phase plan
+// (computed live by the AI planner itself) with a toggleable intent
+// threat-zone, night fog-of-war that hides unseen foes, procedurally
+// drawn unit silhouettes per class with gold tier-2 trim, the
+// turn-order panel, the damage forecast card (tier-2 skills, ballista
+// fire, elevation, emberglass and incoming intents all named), battle
+// log, and the title / deploy-with-promotion / help /
+// victory-with-replay screens. One 1280x800 canvas, everything drawn
+// from state each frame.
 
-import { MAP_W, MAP_H, TERRAIN, WEATHER, MAPS, terrainChar, breakableAt } from './maps.js';
+import { MAP_W, MAP_H, TERRAIN, WEATHER, MAPS, terrainChar, breakableAt, elevationAt, emberglassAt } from './maps.js';
 import { classOf, weaponOf, CLASSES, bondPartner, bondKey, bondRank, roleOf, canPromote, describePromotion, isTier2 } from './classes.js';
 import { reachableTiles, attackTilesFrom, forecast, forecastBreakable, turnOrder, key, unitAt, dangerTilesForSide, visibleTiles } from './rules.js';
+import { enemyIntents, intentThreatTiles, intentLabel } from './ai.js';
 import { unitById, runSummary, deployedRoster, replayFrame, visibleEnemyIds } from './state.js';
 
 export const VIEW_W = 1280;
@@ -26,6 +32,39 @@ const COLORS = {
 
 export function tileCenter(x, y) {
   return { x: BOARD.x + x * BOARD.tile + BOARD.tile / 2, y: BOARD.y + y * BOARD.tile + BOARD.tile / 2 };
+}
+
+// Intent cache: enemyIntents runs the full AI planner, so it is
+// recomputed only when the board signature changes (positions, HP,
+// acted/armed flags, terrain, glass, turn, phase, focus). The arrows
+// therefore always show the plans for the board as it stands now.
+let intentCache = { sig: '', intents: [] };
+export function getIntents(battle) {
+  if (!battle || battle.phase !== 'player' || battle.result) return [];
+  const sig = [
+    battle.turn, battle.phase, battle.focusId || '',
+    battle.map.rows.join('/'),
+    (battle.map.emberglass || []).map((g) => `${g.cracked ? 1 : 0}${g.shattered ? 1 : 0}`).join(''),
+    battle.units.map((u) => `${u.id}:${u.x},${u.y},${u.hp},${u.alive ? 1 : 0},${u.acted ? 1 : 0},${u.skillArmed ? 1 : 0},${u.ambush ? 1 : 0}`).join(';'),
+  ].join('|');
+  if (sig !== intentCache.sig) {
+    intentCache = {
+      sig,
+      intents: enemyIntents(battle.map, battle.units, {
+        hard: battle.campaign && battle.campaign.difficulty === 'hard',
+        bonds: battle.bonds, focusId: battle.focusId,
+      }),
+    };
+  }
+  return intentCache.intents;
+}
+
+export function intentForUnit(battle, unitId) {
+  return getIntents(battle).find((i) => i.unitId === unitId) || null;
+}
+
+export function intentsTargeting(battle, unitId) {
+  return getIntents(battle).filter((i) => i.type === 'attack' && i.targetId === unitId);
 }
 
 export function pixelToTile(px, py) {
@@ -121,11 +160,36 @@ function panelBox(ctx, x, y, w, h, title) {
   }
 }
 
-function drawTerrainTile(ctx, ch, px, py, x, y, time) {
+function drawTerrainTile(ctx, ch, px, py, x, y, time, map = null) {
   const t = TERRAIN[ch] || TERRAIN['.'];
   const s = BOARD.tile;
   ctx.fillStyle = (x + y) % 2 === 0 ? t.color : t.dark;
   ctx.fillRect(px, py, s, s);
+  // Elevation made visible: raised tiles catch light on top, drop a
+  // cliff shadow where the neighbour below is lower, and carry height
+  // pips (▲ per level) in the corner — high ground you can read at a
+  // glance, priced into every forecast.
+  const elev = map ? elevationAt(map, x, y) : 0;
+  if (elev > 0) {
+    ctx.fillStyle = `rgba(255,244,200,${0.10 + elev * 0.07})`;
+    ctx.fillRect(px, py, s, s);
+    const below = y + 1 < MAP_H ? elevationAt(map, x, y + 1) : 0;
+    if (below < elev) {
+      ctx.fillStyle = 'rgba(30,22,10,0.55)';
+      ctx.fillRect(px, py + s - 4 - (elev - below) * 4, s, 4 + (elev - below) * 4);
+      ctx.fillStyle = 'rgba(255,230,160,0.5)';
+      ctx.fillRect(px, py + s - 6 - (elev - below) * 4, s, 2);
+    }
+    const right = x + 1 < MAP_W ? elevationAt(map, x + 1, y) : 0;
+    if (right < elev) {
+      ctx.fillStyle = 'rgba(30,22,10,0.35)';
+      ctx.fillRect(px + s - 3 - (elev - right) * 3, py, 3 + (elev - right) * 3, s);
+    }
+    ctx.fillStyle = '#fff3c4';
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('▲'.repeat(elev), px + 3, py + 12);
+  }
   ctx.strokeStyle = 'rgba(0,0,0,0.18)';
   ctx.lineWidth = 1;
   ctx.strokeRect(px + 0.5, py + 0.5, s - 1, s - 1);
@@ -243,8 +307,55 @@ function drawTerrainTile(ctx, ch, px, py, x, y, time) {
     ctx.textAlign = 'center';
     ctx.fillText('BALLISTA', cx, py + s - 4);
     ctx.textAlign = 'left';
+  } else if (ch === 'E') {
+    // Emberglass: a sheet of volcanic glass over cooling lava — bright
+    // facets, a molten seam, and a warning label. Cracks are drawn by
+    // drawEmberglass once the sheet has taken weight or a blow.
+    ctx.fillStyle = '#e8862e';
+    ctx.beginPath();
+    ctx.moveTo(px + 6, py + s - 8); ctx.lineTo(px + 20, py + 8); ctx.lineTo(px + 34, py + 16); ctx.lineTo(px + s - 6, py + s - 12);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#f7b955';
+    ctx.beginPath();
+    ctx.moveTo(px + 20, py + 8); ctx.lineTo(px + 34, py + 16); ctx.lineTo(px + 26, py + 30); ctx.lineTo(px + 14, py + 24);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#ffd94d';
+    ctx.lineWidth = 2.5;
+    const seam = Math.sin(time * 2.2 + x * 3 + y) * 1.5;
+    ctx.beginPath(); ctx.moveTo(px + 10, py + s - 14 + seam); ctx.quadraticCurveTo(cx, cy + 6, px + s - 10, py + 18 - seam); ctx.stroke();
+    ctx.fillStyle = '#fff3c4';
+    ctx.font = 'bold 9px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('EMBERGLASS', cx, py + s - 4);
+    ctx.textAlign = 'left';
   }
   ctx.restore();
+}
+
+// Cracked emberglass: white fracture lines and a pulsing warning, so
+// the next shatter is never a surprise (the forecast names it too).
+function drawEmberglass(ctx, battle, glassList) {
+  for (const g of glassList || []) {
+    if (g.shattered) continue;
+    const px = BOARD.x + g.x * BOARD.tile;
+    const py = BOARD.y + g.y * BOARD.tile;
+    const s = BOARD.tile;
+    if (!g.cracked) continue;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(px + 8, py + 10); ctx.lineTo(px + 24, py + 26); ctx.lineTo(px + 16, py + 42);
+    ctx.moveTo(px + 24, py + 26); ctx.lineTo(px + 42, py + 20);
+    ctx.moveTo(px + 24, py + 26); ctx.lineTo(px + 38, py + 40);
+    ctx.stroke();
+    ctx.fillStyle = '#ff5a3c';
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('CRACKED!', px + s / 2, py + 12);
+    ctx.textAlign = 'left';
+    ctx.restore();
+  }
 }
 
 // Siege damage made visible: cracks spread and an HP bar shrinks as a
@@ -563,6 +674,127 @@ function drawWeather(ctx, battle, time) {
   ctx.fillText('♥ bond', bx + 168, by + bh - 16);
 }
 
+// Enemy intent arrows: the telegraphs. A dashed orange path shows the
+// route the foe will walk, a solid red arrow from its destination to
+// its target, pulsing brackets on the target tile, and a chip naming
+// the strike (damage and hit from the real forecast). Healers draw a
+// green arrow to their patient, siege crews a gold one to the wall,
+// advancing foes a dashed path ending in a diamond. Unseen foes in
+// fog-of-war draw nothing — what you cannot see, you cannot read.
+function drawIntents(ctx, view, time) {
+  const battle = view.battle;
+  if (view.showIntents === false || battle.phase !== 'player' || battle.result) return;
+  const seen = battle.map.fogOfWar ? visibleEnemyIds(battle) : null;
+  const intents = getIntents(battle);
+  const pulse = 0.65 + Math.sin(time * 4) * 0.3;
+  // Strike chips stack upward when several arrows share one victim,
+  // so focus fire reads as a pile of numbers, not a smear.
+  const chipStack = new Map();
+  for (const intent of intents) {
+    if (seen && !seen.has(intent.unitId)) continue;
+    const from = tileCenter(intent.from.x, intent.from.y);
+    const dest = tileCenter(intent.to.x, intent.to.y);
+    const moves = intent.path && intent.path.length > 1;
+    ctx.save();
+    // Planned route (dashed), offset slightly so stacked paths read.
+    if (moves) {
+      ctx.strokeStyle = 'rgba(255,157,69,0.85)';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      intent.path.forEach((p, i) => {
+        const c = tileCenter(p.x, p.y);
+        if (i === 0) ctx.moveTo(c.x, c.y); else ctx.lineTo(c.x, c.y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    const strikeColor = intent.type === 'heal' ? '#7ee787' : intent.type === 'break' ? '#f2c14e' : '#ff4d42';
+    if (intent.targetTile && (intent.type === 'attack' || intent.type === 'heal' || intent.type === 'break')) {
+      const tgt = tileCenter(intent.targetTile.x, intent.targetTile.y);
+      // Solid arrow destination -> target, stopping short of the figure.
+      const dx = tgt.x - dest.x;
+      const dy = tgt.y - dest.y;
+      const len = Math.max(1, Math.hypot(dx, dy));
+      const ex = tgt.x - (dx / len) * 20;
+      const ey = tgt.y - (dy / len) * 20;
+      ctx.strokeStyle = strikeColor;
+      ctx.lineWidth = 4;
+      ctx.globalAlpha = 0.95;
+      ctx.beginPath(); ctx.moveTo(dest.x, dest.y); ctx.lineTo(ex, ey); ctx.stroke();
+      const ang = Math.atan2(dy, dx);
+      ctx.fillStyle = strikeColor;
+      ctx.beginPath();
+      ctx.moveTo(tgt.x - (dx / len) * 8, tgt.y - (dy / len) * 8);
+      ctx.lineTo(ex - Math.cos(ang - 0.45) * 14, ey - Math.sin(ang - 0.45) * 14);
+      ctx.lineTo(ex - Math.cos(ang + 0.45) * 14, ey - Math.sin(ang + 0.45) * 14);
+      ctx.closePath(); ctx.fill();
+      // Pulsing brackets on the target tile.
+      ctx.globalAlpha = pulse;
+      ctx.strokeStyle = strikeColor;
+      ctx.lineWidth = 3;
+      const bx = BOARD.x + intent.targetTile.x * BOARD.tile;
+      const by = BOARD.y + intent.targetTile.y * BOARD.tile;
+      const s = BOARD.tile;
+      const L = 13;
+      ctx.beginPath();
+      ctx.moveTo(bx + 3, by + 3 + L); ctx.lineTo(bx + 3, by + 3); ctx.lineTo(bx + 3 + L, by + 3);
+      ctx.moveTo(bx + s - 3 - L, by + 3); ctx.lineTo(bx + s - 3, by + 3); ctx.lineTo(bx + s - 3, by + 3 + L);
+      ctx.moveTo(bx + s - 3, by + s - 3 - L); ctx.lineTo(bx + s - 3, by + s - 3); ctx.lineTo(bx + s - 3 - L, by + s - 3);
+      ctx.moveTo(bx + 3 + L, by + s - 3); ctx.lineTo(bx + 3, by + s - 3); ctx.lineTo(bx + 3, by + s - 3 - L);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      // Strike chip: the honest numbers, above the target.
+      if (intent.type === 'attack' && intent.forecast) {
+        const f = intent.forecast;
+        const label = `${f.dmg}${f.strikes > 1 ? `×${f.strikes}` : ''} dmg · ${f.hit}%${f.lethal ? ' LETHAL' : ''}`;
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        const w = ctx.measureText(label).width + 12;
+        const cx = Math.max(BOARD.x + w / 2, Math.min(BOARD.x + MAP_W * BOARD.tile - w / 2, tgt.x));
+        const stackKey = `${intent.targetTile.x},${intent.targetTile.y}`;
+        const stackIdx = chipStack.get(stackKey) || 0;
+        chipStack.set(stackKey, stackIdx + 1);
+        const cy = Math.max(BOARD.y + 12, tgt.y - 34 - stackIdx * 20);
+        ctx.fillStyle = f.lethal ? '#c0392b' : 'rgba(60,14,12,0.92)';
+        rr(ctx, cx - w / 2, cy - 10, w, 18, 5);
+        ctx.fill();
+        ctx.strokeStyle = strikeColor;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, cx, cy + 3);
+        ctx.textAlign = 'left';
+      } else if (intent.type === 'heal') {
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.fillStyle = '#7ee787';
+        ctx.textAlign = 'center';
+        ctx.fillText(`+${intent.healAmount}`, tgt.x, Math.max(BOARD.y + 12, tgt.y - 26));
+        ctx.textAlign = 'left';
+      }
+    } else if (moves) {
+      // Advance/retreat: a diamond on the destination tile.
+      ctx.strokeStyle = 'rgba(255,157,69,0.95)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(dest.x, dest.y - 11); ctx.lineTo(dest.x + 11, dest.y); ctx.lineTo(dest.x, dest.y + 11); ctx.lineTo(dest.x - 11, dest.y);
+      ctx.closePath(); ctx.stroke();
+    }
+    // Intent badge on the foe itself: a small red chevron.
+    ctx.fillStyle = strikeColor;
+    ctx.beginPath();
+    ctx.moveTo(from.x - 6, from.y - 26); ctx.lineTo(from.x + 6, from.y - 26); ctx.lineTo(from.x, from.y - 18);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  if (intents.length && !view.showThreat) {
+    ctx.fillStyle = '#ffb3ab';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('ENEMY INTENTS (I) · red arrows = next-phase strikes', BOARD.x + 8, BOARD.y - 14);
+  }
+}
+
 function drawBoard(ctx, view, time) {
   const battle = view.battle;
   // Replay scrubber: on the victory screen a frozen turn frame can
@@ -573,12 +805,14 @@ function drawBoard(ctx, view, time) {
   ctx.fillStyle = '#0e1015';
   rr(ctx, BOARD.x - 8, BOARD.y - 8, MAP_W * BOARD.tile + 16, MAP_H * BOARD.tile + 16, 10);
   ctx.fill();
+  const elevMap = replay && replay.frame.elevations ? { ...battle.map, elevations: replay.frame.elevations } : battle.map;
   for (let y = 0; y < MAP_H; y += 1) {
     for (let x = 0; x < MAP_W; x += 1) {
-      drawTerrainTile(ctx, rows[y][x], BOARD.x + x * BOARD.tile, BOARD.y + y * BOARD.tile, x, y, time);
+      drawTerrainTile(ctx, rows[y][x], BOARD.x + x * BOARD.tile, BOARD.y + y * BOARD.tile, x, y, time, elevMap);
     }
   }
   if (!replay) drawBreakables(ctx, battle);
+  drawEmberglass(ctx, battle, replay ? replay.frame.emberglass : battle.map.emberglass);
   if (replay) {
     ctx.fillStyle = 'rgba(14,17,24,0.88)';
     rr(ctx, BOARD.x + MAP_W * BOARD.tile - 368, BOARD.y + 8, 360, 30, 7);
@@ -590,16 +824,42 @@ function drawBoard(ctx, view, time) {
     ctx.textAlign = 'left';
     ctx.fillText(`REPLAY ${replay.index + 1}/${replay.total} · ${replay.frame.label}`, BOARD.x + MAP_W * BOARD.tile - 358, BOARD.y + 28);
   }
-  if (view.showThreat) {
-    ctx.fillStyle = 'rgba(200,80,220,0.30)';
-    for (const k of dangerTilesForSide(battle.map, battle.units, 'enemy')) {
-      const [tx, ty] = k.split(',').map(Number);
-      ctx.fillRect(BOARD.x + tx * BOARD.tile + 2, BOARD.y + ty * BOARD.tile + 2, BOARD.tile - 4, BOARD.tile - 4);
+  if (view.showThreat && !replay) {
+    // Intent threat-zone: pale red where next phase's arrows will be
+    // able to strike from, deep red with a border on the exact tiles
+    // the arrows target. Falls back to the raw danger map in the
+    // enemy phase, when intents no longer apply.
+    const intents = getIntents(battle);
+    if (intents.length) {
+      const { struck, threatened } = intentThreatTiles(battle.map, battle.units, intents);
+      ctx.fillStyle = 'rgba(229,83,75,0.22)';
+      for (const k of threatened) {
+        const [tx, ty] = k.split(',').map(Number);
+        ctx.fillRect(BOARD.x + tx * BOARD.tile + 2, BOARD.y + ty * BOARD.tile + 2, BOARD.tile - 4, BOARD.tile - 4);
+      }
+      ctx.fillStyle = 'rgba(200,30,30,0.42)';
+      ctx.strokeStyle = 'rgba(255,90,80,0.95)';
+      ctx.lineWidth = 2;
+      for (const k of struck) {
+        const [tx, ty] = k.split(',').map(Number);
+        ctx.fillRect(BOARD.x + tx * BOARD.tile + 2, BOARD.y + ty * BOARD.tile + 2, BOARD.tile - 4, BOARD.tile - 4);
+        ctx.strokeRect(BOARD.x + tx * BOARD.tile + 2, BOARD.y + ty * BOARD.tile + 2, BOARD.tile - 4, BOARD.tile - 4);
+      }
+      ctx.fillStyle = '#ffb3ab';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('INTENT THREAT-ZONE (T) · deep red = arrow targets', BOARD.x + 8, BOARD.y - 14);
+    } else {
+      ctx.fillStyle = 'rgba(229,83,75,0.28)';
+      for (const k of dangerTilesForSide(battle.map, battle.units, 'enemy')) {
+        const [tx, ty] = k.split(',').map(Number);
+        ctx.fillRect(BOARD.x + tx * BOARD.tile + 2, BOARD.y + ty * BOARD.tile + 2, BOARD.tile - 4, BOARD.tile - 4);
+      }
+      ctx.fillStyle = '#ffb3ab';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('ENEMY THREAT (T)', BOARD.x + 8, BOARD.y - 14);
     }
-    ctx.fillStyle = '#e9b8ff';
-    ctx.font = 'bold 13px system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('ENEMY THREAT (T)', BOARD.x + 8, BOARD.y - 14);
   }
   const selected = battle.selectedId ? unitById(battle, battle.selectedId) : null;
   if (selected && selected.alive && battle.phase === 'player' && !selected.acted) {
@@ -655,6 +915,7 @@ function drawBoard(ctx, view, time) {
     if (seenEnemies && unit.side === 'enemy' && !seenEnemies.has(unit.id)) continue;
     drawUnit(ctx, unit, time, selected && unit.id === selected.id && !replay, battle);
   }
+  if (!replay) drawIntents(ctx, view, time);
   if (battle.map.fogOfWar && !replay) {
     // Darkness beyond sight: dim every unseen tile, keep seen ground lit.
     const vis = visibleTiles(battle.map, battle.units, 'player');
@@ -669,7 +930,7 @@ function drawBoard(ctx, view, time) {
     ctx.fillStyle = '#cfe4ff';
     ctx.font = 'bold 13px system-ui, sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText('NIGHT FOG — sight 3 (tier-2: 4)', BOARD.x + 8, BOARD.y - 14);
+    ctx.fillText('NIGHT FOG — sight 3 (tier-2: 4)', BOARD.x + (view.showThreat ? 430 : 8), BOARD.y - 14);
   }
   drawWeather(ctx, battle, time);
   const cursor = battle.cursor;
@@ -734,7 +995,9 @@ function drawTurnOrder(ctx, battle) {
     ctx.beginPath(); ctx.arc(x + 20, y - 4, 5, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = unit.acted ? COLORS.dim : COLORS.ink;
     ctx.textAlign = 'left';
-    ctx.fillText(hidden ? '??? · hidden in the dark' : `${unit.name} · ${classOf(unit).name} Lv${unit.level}`, x + 32, y);
+    const intent = !hidden && unit.side === 'enemy' ? intentForUnit(battle, unit.id) : null;
+    const intentTag = intent && intent.type === 'attack' ? ` ▸${intent.targetName}` : intent && intent.type === 'heal' ? ` ✚${intent.targetName}` : '';
+    ctx.fillText(hidden ? '??? · hidden in the dark' : `${unit.name} · ${classOf(unit).name} Lv${unit.level}${intentTag}`, x + 32, y);
     ctx.fillStyle = COLORS.dim;
     ctx.fillText(hidden ? 'SPD ?' : `SPD ${unit.spd}`, x + 252, y);
     if (!hidden) hpBar(ctx, x + 308, y - 9, 76, unit);
@@ -753,11 +1016,15 @@ function drawUnitCard(ctx, battle) {
   ctx.font = '14px system-ui, sans-serif';
   if (!unit) {
     const t = TERRAIN[terrainChar(battle.map, battle.cursor.x, battle.cursor.y)];
+    const elev = elevationAt(battle.map, battle.cursor.x, battle.cursor.y);
+    const glass = emberglassAt(battle.map, battle.cursor.x, battle.cursor.y);
     ctx.fillStyle = COLORS.ink;
     ctx.fillText(`${t.name} — DEF +${t.def}, avoid +${t.avo}${t.heal ? `, heals ${t.heal}` : ''}, move cost ${t.cost >= 90 ? 'impassable' : t.cost}`, x + 12, 340);
+    ctx.fillStyle = elev > 0 ? COLORS.gold : COLORS.dim;
+    ctx.fillText(elev > 0 ? `Elevation ${elev} — high ground: strikes downhill +${10 * elev} hit/+${2 * elev} dmg vs the plain below.` : 'Elevation 0 — flat ground. Hills and terraces grant high ground.', x + 12, 362);
     ctx.fillStyle = COLORS.dim;
-    ctx.fillText('Select a blue unit to move. Tab cycles units.', x + 12, 366);
-    ctx.fillText('Blue = move range · Red = attack range.', x + 12, 388);
+    ctx.fillText(glass ? `Emberglass${glass.cracked ? ' CRACKED' : ''}: attacking from it shatters it (-5 HP, → rubble).` : 'Select a blue unit to move. Tab cycles units.', x + 12, 384);
+    ctx.fillText('Blue = move range · Red = attack range · red arrows = enemy intents (I).', x + 12, 406);
     return;
   }
   const cls = classOf(unit);
@@ -785,6 +1052,31 @@ function drawUnitCard(ctx, battle) {
   ctx.fillText(`${weapon.name} · range ${range} · might ${weapon.might}`, x + 12, 424);
   ctx.fillStyle = unit.cooldown > 0 ? COLORS.dim : COLORS.gold;
   ctx.fillText(`Skill: ${cls.skill.name}${unit.skillArmed ? ' (armed ★)' : ''}${unit.cooldown > 0 ? ` — ready in ${unit.cooldown}` : ' — ready (Q)'}`, x + 12, 440);
+  // Elevation + intent strip: where this unit stands, and (for foes)
+  // exactly what it plans to do next phase — the arrow in words.
+  const elevHere = elevationAt(battle.map, unit.x, unit.y);
+  const glassHere = emberglassAt(battle.map, unit.x, unit.y);
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  ctx.fillStyle = elevHere > 0 ? COLORS.gold : COLORS.dim;
+  ctx.fillText(`▲ Elevation ${elevHere}${glassHere ? ` · on emberglass${glassHere.cracked ? ' CRACKED' : ''}` : ''}`, x + 12, 452);
+  if (unit.side === 'enemy') {
+    const intent = intentForUnit(battle, unit.id);
+    if (intent) {
+      ctx.fillStyle = intent.type === 'attack' ? '#ff9d94' : COLORS.dim;
+      ctx.textAlign = 'right';
+      ctx.fillText(fitLine(ctx, `Intent: ${intentLabel(intent)}`, 300), x + PANEL.w - 12, 452);
+      ctx.textAlign = 'left';
+    }
+  } else {
+    const incoming = intentsTargeting(battle, unit.id);
+    if (incoming.length) {
+      ctx.fillStyle = '#ff9d94';
+      ctx.textAlign = 'right';
+      ctx.fillText(fitLine(ctx, `⚠ Targeted: ${incoming.map((i) => i.unitName).join(', ')}`, 300), x + PANEL.w - 12, 452);
+      ctx.textAlign = 'left';
+    }
+  }
+  ctx.font = '13px system-ui, sans-serif';
   const partnerName = bondPartner(unit.name);
   ctx.textAlign = 'right';
   if (partnerName && unit.side === 'player') {
@@ -840,7 +1132,7 @@ function drawForecast(ctx, battle) {
     ctx.fillText('Enter) to preview damage before striking.', x + 12, 518);
     ctx.fillText('Triangle: sword ▸ axe ▸ lance ▸ sword.', x + 12, 539);
     ctx.fillText('Forest +20 avoid · Fort heals 4 · Lava burns 3.', x + 12, 557);
-    ctx.fillText('Click a cracked wall to batter it; crew a ballista for range 3-5.', x + 12, 575);
+    ctx.fillText('High ground ▲: +10 hit/+2 dmg per level. Glass shatters.', x + 12, 575);
     const foesLeft = battle.units.filter((u) => u.alive && u.side === 'enemy').length;
     const escapeNote = battle.map.objective === 'escape' ? ` · escaped ${battle.escapedCount}/${battle.map.escapeNeeded || 3}` : '';
     const reinfNote = battle.reinforcementsPending && battle.reinforcementsPending.length ? ` · reinforcements turn ${battle.reinforcementsPending[0].turn}` : '';
@@ -885,6 +1177,8 @@ function drawForecast(ctx, battle) {
   ctx.fillStyle = COLORS.ink;
   ctx.font = '13px system-ui, sans-serif';
   const notes = [];
+  if (fc.elevNote) notes.push(fc.elevNote);
+  if (fc.counterElevNote) notes.push(`counter: ${fc.counterElevNote}`);
   if (fc.atk.tri === 'advantage') notes.push('triangle advantage');
   if (fc.atk.tri === 'disadvantage') notes.push('triangle disadvantage');
   notes.push(`${fc.atk.terrainName.toLowerCase()} ground`);
@@ -894,13 +1188,37 @@ function drawForecast(ctx, battle) {
   if (fc.diveBonus && !fc.skillNote.includes('Sky Rend')) notes.push('Gale Dive +5');
   if (fc.bossPhase2) notes.push('Malachar ENRAGED');
   if (fc.counterLethal) notes.push('counter could kill you');
-  const notesText = notes.join(' · ');
-  if (ctx.measureText(notesText).width > PANEL.w - 24) ctx.font = '11px system-ui, sans-serif';
-  ctx.fillText(notesText, x + 12, 562);
+  // Notes wrap onto two lines so elevation, skills and mastery never
+  // run off the card edge.
+  ctx.font = '11.5px system-ui, sans-serif';
+  const noteLines = [''];
+  for (const note of notes) {
+    const trial = noteLines[noteLines.length - 1] ? `${noteLines[noteLines.length - 1]} · ${note}` : note;
+    if (ctx.measureText(trial).width > PANEL.w - 24 && noteLines[noteLines.length - 1]) noteLines.push(note);
+    else noteLines[noteLines.length - 1] = trial;
+  }
+  noteLines.slice(0, 2).forEach((line, i) => ctx.fillText(fitLine(ctx, line, PANEL.w - 24), x + 12, 554 + i * 14));
+  // Emberglass and incoming intents get their own warning line: the
+  // ground and the arrows are part of this decision, not a surprise.
+  const warningLines = [];
+  if (fc.emberglassNote) warningLines.push(fc.emberglassNote);
+  const foeIntent = intentForUnit(battle, target.id);
+  const intentParts = [];
+  if (foeIntent) {
+    intentParts.push(foeIntent.type === 'attack' && foeIntent.forecast
+      ? `Foe intent: strike ${foeIntent.targetName} ${foeIntent.forecast.dmg} dmg ${foeIntent.forecast.hit}%`
+      : `Foe intent: ${intentLabel(foeIntent)}`);
+  }
+  const incoming = intentsTargeting(battle, attacker.id).filter((i) => i.unitId !== target.id);
+  if (incoming.length) intentParts.push(`⚠ ${incoming.map((i) => i.unitName).join(', ')} will strike ${attacker.name}`);
+  if (intentParts.length) warningLines.push(intentParts.join(' · '));
+  ctx.fillStyle = '#ff9d94';
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  warningLines.slice(0, 2).forEach((line, i) => ctx.fillText(fitLine(ctx, line, PANEL.w - 24), x + 12, 582 + i * 12));
   ctx.font = '13px system-ui, sans-serif';
   ctx.fillStyle = COLORS.gold;
   ctx.font = 'bold 15px system-ui, sans-serif';
-  ctx.fillText('Click foe / Enter to strike · Esc to step back', x + 12, 590);
+  ctx.fillText('Click foe / Enter to strike · Esc to step back', x + 12, 606);
 }
 
 function drawButtons(ctx, view) {
@@ -991,7 +1309,7 @@ function drawTitle(ctx, view, time) {
   ctx.fillStyle = COLORS.dim;
   ctx.font = '15px system-ui, sans-serif';
   const cleared = view.campaign.mapsCleared;
-  ctx.fillText(`Campaign: ${MAPS.length} maps (rout · seize · boss · escape · final stand · night ambush · castle siege)`, VIEW_W / 2, 434);
+  ctx.fillText(`Campaign: ${MAPS.length} maps (rout · seize · boss · escape · final stand · night ambush · castle siege · ashen terraces)`, VIEW_W / 2, 434);
   ctx.fillText(`cleared ${cleared}/${MAPS.length} · total kills ${view.campaign.totalKills} · ${view.campaign.difficulty === 'hard' ? 'HARD' : 'Normal'}${view.campaign.ngPlus ? ` · New Game+ ${view.campaign.ngPlus}` : ''} · heroes promote at Lv5`, VIEW_W / 2, 452);
   drawButtons(ctx, view);
   ctx.textAlign = 'left';
@@ -1018,7 +1336,7 @@ function drawDeploy(ctx, view, time) {
   ctx.fillText(`${map.objectiveText}  ·  Weather: ${w.label}  ·  Par ${map.par} turns`, VIEW_W / 2, 144);
   if (map.intro) {
     ctx.font = 'italic 14px system-ui, sans-serif';
-    ctx.fillText(map.intro, VIEW_W / 2, 162);
+    ctx.fillText(fitLine(ctx, map.intro, VIEW_W - 80), VIEW_W / 2, 162);
     ctx.font = '16px system-ui, sans-serif';
   }
   const enemyLine = map.enemies.map((e) => CLASSES[e.cls].name).join(' · ');
@@ -1150,6 +1468,7 @@ function drawSummary(ctx, view) {
     ['Level-ups', summary.levelUps.length ? summary.levelUps.join(', ') : 'none'],
     ...(summary.promotions.length ? [['Promotions', summary.promotions.join(', ')]] : []),
     ...(summary.breaks ? [['Structures broken', `${summary.breaks}`]] : []),
+    ...(summary.shatters ? [['Emberglass shattered', `${summary.shatters}`]] : []),
     ['Survivors', summary.survivors.join(', ') || 'none'],
     ...(summary.escaped.length ? [['Escaped', summary.escaped.join(', ')]] : []),
     ['Campaign', `${summary.mapsCleared}/${summary.mapsTotal} maps · ${summary.campaignKills} total kills${summary.ngPlus ? ` · NG+${summary.ngPlus}` : ''}`],
@@ -1176,8 +1495,8 @@ function drawHelp(ctx) {
   ctx.fillRect(0, 0, VIEW_W, VIEW_H);
   panelBox(ctx, 240, 90, 800, 620, 'HOW TO PLAY — EMBER BANNER');
   const lines = [
-    'Goal: clear 7 maps — rout, seize, two stands against Warlord Malachar, an',
-    'escape, a night ambush in fog-of-war, and a castle siege. Deploy 6 of 8 heroes.',
+    'Goal: clear 8 maps — rout, seize, two stands against Warlord Malachar, an',
+    'escape, a night ambush, a castle siege, and the Ashen Terraces. Deploy 6 of 8.',
     '',
     'Your phase: click a blue unit (or Tab to it). Blue tiles are where it can move,',
     'red tiles where it can strike. Click a blue tile to move (path preview follows',
@@ -1194,22 +1513,29 @@ function drawHelp(ctx) {
     'stone). Walls fall to rubble, bridges to river. Crew a ballista to fire',
     '3-5 tiles for +5 damage, -5 hit. Every modifier is named in the forecast.',
     '',
+    'Elevation & emberglass: ▲ tiles are high ground — strikes downhill gain',
+    '+10 hit/+2 dmg per level, uphill shots lose the same; fliers ignore height.',
+    'Climbing costs +1 move; two-level cliffs block ground units. Emberglass',
+    'shatters under an attacker (-5 HP, becomes rubble) and cracks under a',
+    'defender. Red arrows telegraph every foe\'s next-phase plan (I toggles);',
+    'T shades the intent threat-zone. Plan around the arrows, then strike.',
+    '',
     'Promotion: at Lv5 a hero promotes on the deploy screen (gold ★ PROMOTE,',
     'or R) — Swordmaster, Sentinel, Sniper, Sage, Bishop, Paladin, General,',
     'Falcon Knight, Sorcerer — with a stronger skill and +5 crit mastery.',
     'Weapon triangle: sword ▸ axe ▸ lance ▸ sword. Bonds (♥) grant +12 hit,',
     '+2 damage. Skills (Q) charge on cooldowns. Malachar enrages at half HP.',
     'After victory, scrub the replay with , . and start New Game+ to keep',
-    'levels, bonds and promotions against stronger foes. T threat, P save.',
+    'levels, bonds and promotions against stronger foes. I intents, T threat, P save.',
   ];
-  ctx.font = '15px system-ui, sans-serif';
+  ctx.font = '13.5px system-ui, sans-serif';
   lines.forEach((line, i) => {
     ctx.fillStyle = COLORS.ink;
-    ctx.fillText(line, 272, 132 + i * 21.5);
+    ctx.fillText(line, 272, 130 + i * 17.5);
   });
   ctx.fillStyle = COLORS.gold;
   ctx.font = 'bold 15px system-ui, sans-serif';
-  ctx.fillText('Press H or click Help to return to the battle.', 272, 686);
+  ctx.fillText('Press H or click Help to return to the battle.', 272, 700);
 }
 
 export function draw(ctx, view, time) {

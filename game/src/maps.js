@@ -1,10 +1,13 @@
-// Maps, terrain and weather for Ember Banner. Seven handcrafted campaign
+// Maps, terrain and weather for Ember Banner. Eight handcrafted campaign
 // maps, each with its own objective and weather, plus a seeded procedural
 // skirmish generator. Terrain drives movement cost, cover and healing,
-// and weather bends hit rates, so where and when a unit stands matters as
-// much as which unit it is. The last two maps add night fog-of-war with
-// ambushers, and a castle siege with ballistae and breakable walls and
-// bridges — stone that can be battered down mid-battle.
+// weather bends hit rates, and elevation (0-2) bends them further: high
+// ground strikes harder and truer, uphill shots falter, fliers ignore
+// height entirely. Emberglass tiles are beautiful and treacherous —
+// they crack underfoot and shatter for 5 damage into rubble. The last
+// maps add night fog-of-war with ambushers, a castle siege with
+// ballistae and breakable walls, and the Ashen Terraces, a stepped
+// seize-point climb where every terrace edge is a tactical decision.
 
 export const TERRAIN = {
   '.': { name: 'Plain', cost: 1, def: 0, avo: 0, heal: 0, color: '#8fae5f', dark: '#7c9a50' },
@@ -24,7 +27,54 @@ export const TERRAIN = {
   X: { name: 'Castle Wall', cost: 99, def: 3, avo: 0, heal: 0, color: '#6b6f78', dark: '#595d66' },
   r: { name: 'Rubble', cost: 2, def: 1, avo: 10, heal: 0, color: '#8a8378', dark: '#756e62' },
   A: { name: 'Ballista', cost: 1, def: 1, avo: 0, heal: 0, color: '#a8895a', dark: '#93764c' },
+  // Emberglass: volcanic glass sheets cooled over old lava flows. They
+  // glitter, they grant a little shimmering cover, and they cannot bear
+  // a fight: attacking from emberglass shatters it under the attacker
+  // (5 damage, tile becomes rubble), being struck on emberglass cracks
+  // it, and a cracked sheet shatters on the next hit or the next turn
+  // ended standing on it. Every part of that is named in the forecast.
+  E: { name: 'Emberglass', cost: 1, def: 0, avo: 5, heal: 0, color: '#d97b2f', dark: '#c26424' },
 };
+
+export const EMBERGLASS_DAMAGE = 5;
+
+// Elevation 0-2. A map may carry an explicit `elevations` grid of digit
+// strings; otherwise height derives from terrain (Hill 1, Peak 2).
+// Striking downhill: +10 hit and +2 damage per level of advantage.
+// Striking uphill: -10 hit and -2 damage per level. Fliers fight from
+// the sky and ignore elevation on both sides of the exchange. Climbing
+// one level costs +1 movement; a two-level cliff cannot be climbed at
+// all by ground units (find the terrace steps, or fly).
+export function elevationAt(map, x, y) {
+  if (!map || x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) return 0;
+  if (map.elevations && map.elevations[y]) {
+    const v = Number(map.elevations[y][x]);
+    return Number.isFinite(v) ? Math.max(0, Math.min(2, v)) : 0;
+  }
+  const ch = map.rows[y][x];
+  if (ch === 'M') return 2;
+  if (ch === 'H') return 1;
+  return 0;
+}
+
+export function isFlierCls(cls) {
+  return cls === 'pegasus' || cls === 'falcon';
+}
+
+// The elevation exchange between a striker standing on (fromX, fromY)
+// and a target standing on (toX, toY): signed hit/damage modifiers and
+// the words the forecast shows. Zero for fliers on either side.
+export function elevationMods(map, attackerCls, defenderCls, fromX, fromY, toX, toY) {
+  if (isFlierCls(attackerCls) || isFlierCls(defenderCls)) {
+    return { diff: 0, hit: 0, dmg: 0, note: '', attackerElev: elevationAt(map, fromX, fromY), defenderElev: elevationAt(map, toX, toY) };
+  }
+  const attackerElev = elevationAt(map, fromX, fromY);
+  const defenderElev = elevationAt(map, toX, toY);
+  const diff = attackerElev - defenderElev;
+  if (diff > 0) return { diff, hit: 10 * diff, dmg: 2 * diff, note: `High ground +${10 * diff} hit/+${2 * diff} dmg`, attackerElev, defenderElev };
+  if (diff < 0) return { diff, hit: 10 * diff, dmg: 2 * diff, note: `Uphill ${10 * diff} hit/${2 * diff} dmg`, attackerElev, defenderElev };
+  return { diff: 0, hit: 0, dmg: 0, note: '', attackerElev, defenderElev };
+}
 
 // Breakable structures tracked per battle (see state.startBattle): a wall
 // falls to rubble, a bridge falls to the river. HP lives on the battle's
@@ -64,13 +114,13 @@ export const MAPS = [
       '....FF....H...',
       '.FF....WW...F.',
       '....F..WW..FF.',
-      '..H....BB....H',
+      '..H....BB...EH',
       '....FF.WW.F...',
       '.F.....WW...T.',
       '....H..WW.....',
       '..FF...BB..FF.',
       '....F..WW..H..',
-      '.T.....WW...F.',
+      '.T..E..WW...F.',
       '....FF....FF..',
     ],
     playerSpots: [[1, 5], [2, 4], [2, 6], [1, 3], [3, 5], [1, 7]],
@@ -116,7 +166,7 @@ export const MAPS = [
     name: 'Map 3 · Warlord Peak',
     objective: 'boss',
     objectiveText: 'Defeat Warlord Malachar on the peak.',
-    intro: 'Fog on the peak: long shots fade, forests hide more. Malachar waits above.',
+    intro: 'Fog on the peak: long shots fade, forests hide more. The peak is high ground (elevation 2) — strikes downhill gain +10 hit/+2 dmg per level. Malachar waits above.',
     weather: 'fog',
     deployLimit: 6,
     par: 12,
@@ -126,12 +176,25 @@ export const MAPS = [
       '....MM.FF.MM..',
       '.FF....HH...F.',
       '....WW....WW..',
-      '..H.BB.FF.BB.H',
+      '..H.BB.EF.BB.H',
       '....WW....WW..',
       '.F....FF....F.',
       '....H....H....',
       '..FF..TT..FF..',
       '....F....F....',
+    ],
+    elevations: [
+      '00002200002200',
+      '00012111111200',
+      '00002200112200',
+      '00000001100000',
+      '00000000000000',
+      '00100000000010',
+      '00000000000000',
+      '00000000000000',
+      '00001000010000',
+      '00000000000000',
+      '00000000000000',
     ],
     playerSpots: [[6, 9], [5, 8], [7, 8], [4, 9], [8, 9], [6, 10]],
     enemies: [
@@ -178,7 +241,7 @@ export const MAPS = [
     name: 'Map 5 · Ashen Throne',
     objective: 'boss',
     objectiveText: 'Defeat Malachar — beware his second wind.',
-    intro: 'Storm over the Ashen Throne. Lava burns, magic bites deeper, and Malachar enrages at half health.',
+    intro: 'Storm over the Ashen Throne. Lava burns, magic bites deeper, the throne terrace is high ground, and emberglass sheets glitter over the old flows — they shatter underfoot. Malachar enrages at half health.',
     weather: 'storm',
     deployLimit: 6,
     par: 13,
@@ -188,12 +251,25 @@ export const MAPS = [
       '....M..S..M...',
       '.FF..LLLL..FF.',
       '.....L..L.....',
-      '..H...FF....H.',
+      '..H..EFFE...H.',
       '.....WWWW.....',
       '.F...WBBW...F.',
       '.....WWWW.....',
       '..TT......TT..',
       '....F....F....',
+    ],
+    elevations: [
+      '00022000000220',
+      '00012111112100',
+      '00002001020000',
+      '00000000000000',
+      '00000000000000',
+      '00100000000010',
+      '00000000000000',
+      '00000000000000',
+      '00000000000000',
+      '00000000000000',
+      '00000000000000',
     ],
     playerSpots: [[6, 9], [4, 8], [9, 8], [4, 9], [8, 9], [6, 10]],
     enemies: [
@@ -260,11 +336,24 @@ export const MAPS = [
       '.FF.XXX..XXX..',
       '....WWBBBBWW..',
       '..H..WW..WW.H.',
-      '.FF...FF...FF.',
+      '.FF..EFFE..FF.',
       '....H....H....',
       '.A....FF....A.',
       '..TT......TT..',
       '....F....F....',
+    ],
+    elevations: [
+      '00001111110000',
+      '00001111111100',
+      '00001111111000',
+      '00001110011100',
+      '00000000000000',
+      '00100000000010',
+      '00000000000000',
+      '00001000010000',
+      '00000000000000',
+      '00000000000000',
+      '00000000000000',
     ],
     playerSpots: [[6, 9], [4, 8], [9, 8], [5, 9], [8, 9], [6, 10]],
     enemies: [
@@ -280,6 +369,54 @@ export const MAPS = [
     ],
     reinforcements: [
       { turn: 4, cls: 'cavalry', x: 1, y: 6 }, { turn: 4, cls: 'cavalry', x: 12, y: 6 },
+    ],
+  },
+  {
+    id: 'ashen-terraces',
+    name: 'Map 8 · Ashen Terraces',
+    objective: 'seize',
+    objectiveText: 'Climb the terraces: seize the ember shrine on the high plateau.',
+    intro: 'Stepped terraces of ash and emberglass. High ground: +10 hit/+2 dmg per level downhill. Glass shatters (-5). Red arrows telegraph every foe.',
+    weather: 'clear',
+    deployLimit: 6,
+    par: 14,
+    rows: [
+      '....FF..S..FF.',
+      '.F....TTTT..F.',
+      '....F......F..',
+      '..FF..EEEE..FF',
+      '.....FF..FF...',
+      '.H...F....F.H.',
+      '....E..FF..E..',
+      '..FF...BB...FF',
+      '....H..WW..H..',
+      '.T....FF....T.',
+      '....FF....FF..',
+    ],
+    elevations: [
+      '00002222220000',
+      '00002222220000',
+      '00001111111000',
+      '00001111111000',
+      '00001100011000',
+      '00111000011100',
+      '00011000011000',
+      '00000000000000',
+      '00001000010000',
+      '00000000000000',
+      '00000000000000',
+    ],
+    playerSpots: [[6, 9], [4, 8], [9, 8], [5, 9], [8, 9], [6, 10]],
+    enemies: [
+      { cls: 'boss', x: 8, y: 1 }, { cls: 'armor', x: 6, y: 1 },
+      { cls: 'archer', x: 5, y: 2 }, { cls: 'mage', x: 9, y: 2 },
+      { cls: 'spear', x: 7, y: 4 }, { cls: 'blade', x: 6, y: 5 },
+      { cls: 'pegasus', x: 11, y: 4 }, { cls: 'healer', x: 9, y: 0 },
+      { cls: 'darkmage', x: 4, y: 4 },
+    ],
+    reinforcements: [
+      { turn: 4, cls: 'cavalry', x: 1, y: 7 }, { turn: 4, cls: 'cavalry', x: 12, y: 7 },
+      { turn: 6, cls: 'pegasus', x: 7, y: 0 },
     ],
   },
 ];
@@ -317,7 +454,8 @@ export function moveCost(map, x, y, cls) {
 
 // A per-battle copy of a map: rows become mutable strings so destroyed
 // walls and bridges can change the ground without corrupting the shared
-// definition, and breakables gain live HP.
+// definition, breakables gain live HP, and every emberglass sheet gains
+// a crack state (intact -> cracked -> shattered into rubble).
 export function cloneMapForBattle(map) {
   const rows = map.rows.slice();
   const breakables = (map.breakables || []).map((b) => ({
@@ -325,7 +463,26 @@ export function cloneMapForBattle(map) {
     hp: BREAKABLE_KINDS[b.kind].maxHp, maxHp: BREAKABLE_KINDS[b.kind].maxHp,
     destroyed: false,
   }));
-  return { ...map, rows, breakables, playerSpots: map.playerSpots.map((s) => s.slice()), enemies: map.enemies.map((e) => ({ ...e })) };
+  const emberglass = [];
+  for (let y = 0; y < MAP_H; y += 1) {
+    for (let x = 0; x < MAP_W; x += 1) {
+      if (rows[y][x] === 'E') emberglass.push({ x, y, cracked: false, shattered: false });
+    }
+  }
+  return {
+    ...map, rows, breakables, emberglass,
+    elevations: map.elevations ? map.elevations.slice() : undefined,
+    playerSpots: map.playerSpots.map((s) => s.slice()), enemies: map.enemies.map((e) => ({ ...e })),
+  };
+}
+
+export function emberglassAt(map, x, y) {
+  if (!map || !map.emberglass) return terrainChar(map, x, y) === 'E' ? { x, y, cracked: false, shattered: false } : null;
+  return map.emberglass.find((g) => !g.shattered && g.x === x && g.y === y) || null;
+}
+
+export function isEmberglassTile(map, x, y) {
+  return Boolean(emberglassAt(map, x, y));
 }
 
 export function breakableAt(map, x, y) {
@@ -357,6 +514,9 @@ export function proceduralMap(rng, enemyCount = 8) {
     }
   };
   blob('F', 10); blob('F', 8); blob('H', 6); blob('F', 6); blob('H', 4);
+  // Emberglass sheets pool in the vale too — and the hills are high
+  // ground (elevation derives from terrain when no grid is given).
+  blob('E', 3); blob('E', 2);
   const riverX = rng.int(5, 8);
   for (let y = 0; y < MAP_H; y += 1) grid[y][riverX] = 'W';
   grid[rng.int(1, 4)][riverX] = 'B';

@@ -1,16 +1,17 @@
-// Campaign and battle state for Ember Banner: a seven-map campaign with a
-// persistent roster of eight heroes (levels, XP, wounds, bonds and tier-2
-// promotions carry over), a deployment choice before every map,
+// Campaign and battle state for Ember Banner: an eight-map campaign with
+// a persistent roster of eight heroes (levels, XP, wounds, bonds and
+// tier-2 promotions carry over), a deployment choice before every map,
 // Normal/Hard difficulty, a permadeath toggle, skirmish mode, New Game+
 // (the same seasoned roster against stronger foes), phase flow, fort
 // healing and lava burns, reinforcements, escapes, night ambushes, siege
-// destruction, a per-turn replay history with a concise battle log,
-// cooldown ticks and a localStorage save. Rendering and input read this
-// state; they never own it.
+// destruction, emberglass cracking under units that end their turn on
+// it, a per-turn replay history with a concise battle log, cooldown
+// ticks and a localStorage save. Rendering and input read this state;
+// they never own it.
 
 import { MAPS, proceduralMap, terrainAt, cloneMapForBattle } from './maps.js';
 import { makePlayerRoster, makeUnit, classOf, bondPartner, bondKey, bondRank, canPromote, promoteUnit, describePromotion } from './classes.js';
-import { checkObjective, visibleTiles } from './rules.js';
+import { checkObjective, visibleTiles, emberglassStandCheck } from './rules.js';
 import { makeRng, seedFromText } from './rng.js';
 
 const SAVE_KEY = 'ember-banner-save-v3';
@@ -138,7 +139,7 @@ export function startBattle(campaign, mapIndex, skirmishSeed = null) {
     log: [`${map.name} — ${map.objectiveText}`],
     floats: [],
     banner: 'PLAYER PHASE',
-    stats: { kills: 0, damageDealt: 0, damageTaken: 0, heals: 0, levelUps: [], playerDeaths: 0, promotions: [], breaks: 0 },
+    stats: { kills: 0, damageDealt: 0, damageTaken: 0, heals: 0, levelUps: [], playerDeaths: 0, promotions: [], breaks: 0, shatters: 0 },
     // Replay: a snapshot at every turn boundary plus a concise event
     // log, so the victory screen can scrub the battle turn by turn.
     history: [],
@@ -161,6 +162,8 @@ export function snapshotBattle(battle, label) {
       hp: u.hp, maxHp: u.maxHp, level: u.level, alive: u.alive, escaped: Boolean(u.escaped),
     })),
     breakables: (battle.map.breakables || []).map((b) => ({ x: b.x, y: b.y, kind: b.kind, hp: b.hp, maxHp: b.maxHp, destroyed: b.destroyed })),
+    emberglass: (battle.map.emberglass || []).map((g) => ({ x: g.x, y: g.y, cracked: g.cracked, shattered: g.shattered })),
+    elevations: battle.map.elevations ? battle.map.elevations.slice() : null,
     rows: battle.map.rows.slice(),
     logTail: battle.log.slice(-3),
     kills: battle.stats.kills,
@@ -302,9 +305,33 @@ export function endEnemyPhase(battle) {
   if (result && !battle.result) finishBattle(battle, result);
 }
 
-// After every action: heroes ending their turn on an escape gate slip
-// away, then the objective is judged.
-export function afterAction(battle) {
+// Emberglass under a unit that just ended its turn: intact glass
+// cracks, cracked glass shatters for 5 and becomes rubble. Combat
+// already shatters the attacker's sheet inside resolveCombat, so this
+// covers moves, waits, heals and battering — both sides alike.
+export function applyEmberglassStand(battle, unit) {
+  const events = emberglassStandCheck(battle.map, battle.units, unit);
+  for (const ev of events) {
+    if (ev.shattered) {
+      battle.stats.shatters = (battle.stats.shatters || 0) + 1;
+      battle.floats.push({ x: ev.x, y: ev.y, text: `EMBERGLASS SHATTERS -${ev.dmg}`, color: '#ff9d45', age: 0, life: 1.6 });
+      pushLog(battle, `The emberglass under ${unit.name} shatters (-${ev.dmg} HP) — rubble where the sheet stood!`);
+      recordReplayEvent(battle, `Emberglass shatters under ${unit.name}.`);
+      if (!unit.alive && unit.side === 'player') battle.stats.playerDeaths += 1;
+      if (!unit.alive && unit.side === 'enemy') battle.stats.kills += 1;
+    } else if (ev.cracked) {
+      battle.floats.push({ x: ev.x, y: ev.y, text: 'EMBERGLASS CRACKS!', color: '#ffd94d', age: 0, life: 1.4 });
+      pushLog(battle, `The emberglass under ${unit.name} cracks — one more turn on it and it shatters.`);
+    }
+  }
+  return events;
+}
+
+// After every action: the acting unit's emberglass gives way, heroes
+// ending their turn on an escape gate slip away, then the objective
+// is judged.
+export function afterAction(battle, justActed = null) {
+  if (justActed) applyEmberglassStand(battle, justActed);
   if (battle.map.objective === 'escape') {
     for (const unit of battle.units) {
       if (!unit.alive || unit.side !== 'player' || !unit.acted) continue;
@@ -410,6 +437,7 @@ export function runSummary(battle) {
     levelUps: battle.stats.levelUps.slice(),
     promotions: (battle.stats.promotions || []).slice(),
     breaks: battle.stats.breaks || 0,
+    shatters: battle.stats.shatters || 0,
     logSummary: battleLogSummary(battle),
     replayTurns: battle.history.length,
     ngPlus: campaign.ngPlus || 0,
@@ -463,6 +491,7 @@ export function saveGame(campaign, battle) {
         bonds: battle.bonds, escapedCount: battle.escapedCount,
         reinforcementsPending: battle.reinforcementsPending,
         mapRows: battle.map.rows, breakables: battle.map.breakables,
+        emberglass: battle.map.emberglass, elevations: battle.map.elevations,
         history: battle.history, replayLog: battle.replayLog,
       } : null,
     };
@@ -491,6 +520,8 @@ export function loadGame() {
       if (data.battle.reinforcementsPending) battle.reinforcementsPending = data.battle.reinforcementsPending;
       if (data.battle.mapRows) battle.map.rows = data.battle.mapRows;
       if (data.battle.breakables) battle.map.breakables = data.battle.breakables;
+      if (data.battle.emberglass) battle.map.emberglass = data.battle.emberglass;
+      if (data.battle.elevations) battle.map.elevations = data.battle.elevations;
       if (data.battle.history) battle.history = data.battle.history;
       if (data.battle.replayLog) battle.replayLog = data.battle.replayLog;
       battle.log = ['Save loaded. The banner holds.'];

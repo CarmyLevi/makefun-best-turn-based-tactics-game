@@ -1,16 +1,19 @@
 // Screenshot scenes for Ember Banner (?shot=cover|enemy|roster|victory).
 // Each scene builds a real battle through the same state functions the game
 // uses, then arranges units, selection, forecast and damage numbers so the
-// frame shows the game mid-play: cover is the castle siege at the moment
-// of Lira's promotion to Falcon Knight — Sky Rend forecast open against
-// the gate spear, a cracked wall, a crewed ballista, the enraged warlord
-// on his throne; enemy is the night ambush springing from fog-of-war;
-// roster is the siege deploy screen with gold PROMOTE badges; victory is
-// the graded summary with the replay scrubber mid-battle and the concise
-// battle log. Units stay large and readable in every frame.
+// frame shows the game mid-play: cover is the Ashen Terraces at the moment
+// of Tomas's promotion to Sniper — he stands on the high plateau (▲▲)
+// with a Deadeye forecast open downhill against a spearman standing on
+// emberglass, the forecast naming High ground and the cracking glass,
+// while red intent arrows telegraph every foe's next-phase strike over
+// the intent threat-zone; enemy is the night ambush springing from
+// fog-of-war under the threat overlay; roster is the terraces deploy
+// screen with gold PROMOTE badges; victory is the graded summary with
+// the replay scrubber mid-battle and the concise battle log. Units stay
+// large and readable in every frame.
 
 import { newCampaign, startBattle, finishBattle, unitById, snapshotBattle, recordReplayEvent } from './state.js';
-import { grantXp, checkBossPhase, attackBreakable } from './rules.js';
+import { grantXp, checkBossPhase, attackBreakable, shatterEmberglass, crackEmberglass } from './rules.js';
 import { promoteUnit } from './classes.js';
 import { makeRng } from './rng.js';
 
@@ -34,7 +37,7 @@ function byCls(battle, side, cls, nth = 0) {
 function seasonedCampaign() {
   const campaign = newCampaign(20261213, false, 'normal');
   const rng = makeRng(99);
-  campaign.mapsCleared = 5;
+  campaign.mapsCleared = 7;
   campaign.totalKills = 34;
   campaign.roster.forEach((unit, i) => {
     for (let lvl = 0; lvl < 4; lvl += 1) grantXp(rng, unit, 100);
@@ -48,6 +51,9 @@ function seasonedCampaign() {
   lira.hp = lira.maxHp - 3;
   const corin = campaign.roster.find((u) => u.name === 'Corin');
   promoteUnit(corin);
+  const tomas = campaign.roster.find((u) => u.name === 'Tomas');
+  promoteUnit(tomas);
+  tomas.hp = tomas.maxHp - 2;
   campaign.bonds = { 'Corin|Lira': 17, 'Rowan|Sera': 11 };
   // Deploy the fliers' bond pair for the siege; Kellan and Odette rest.
   campaign.deployed = campaign.roster.filter((u) => !['Kellan', 'Odette'].includes(u.name)).map((u) => u.id);
@@ -57,7 +63,7 @@ function seasonedCampaign() {
 export function stageShot(name) {
   if (name === 'roster') {
     const campaign = seasonedCampaign();
-    return { campaign, battle: null, screen: 'deploy', help: false, deployMapIndex: 6 };
+    return { campaign, battle: null, screen: 'deploy', help: false, deployMapIndex: 7 };
   }
 
   if (name === 'enemy') {
@@ -70,7 +76,7 @@ export function stageShot(name) {
     battle.banner = 'ENEMY PHASE';
     const rowan = place(battle, byCls(battle, 'player', 'blade').id, 6, 6, 17);
     const sera = place(battle, byCls(battle, 'player', 'spear').id, 5, 6, 22);
-    place(battle, byCls(battle, 'player', 'archer').id, 4, 8, 18);
+    place(battle, byCls(battle, 'player', 'sniper').id, 4, 8, 18);
     place(battle, byCls(battle, 'player', 'mage').id, 8, 8, 15);
     place(battle, byCls(battle, 'player', 'falcon').id, 7, 5, 20);
     place(battle, byCls(battle, 'player', 'sorcerer').id, 7, 8, 16);
@@ -90,78 +96,80 @@ export function stageShot(name) {
       'You see 3 tiles around each hero — tier-2 heroes see 4.',
       'Survive 6 turns. Something else stirs in the dark…',
     ];
-    return { campaign, battle, screen: 'battle', help: false, flash: { x: rowan.x, y: rowan.y, alpha: 0.35 } };
+    return { campaign, battle, screen: 'battle', help: false, showThreat: true, flash: { x: rowan.x, y: rowan.y, alpha: 0.35 } };
   }
 
-  // Castle siege scenes (cover + victory share the staging).
+  // Ashen Terraces scenes (cover + victory share the staging).
   const campaign = seasonedCampaign();
-  const battle = startBattle(campaign, 6);
-  battle.turn = 6;
+  const battle = startBattle(campaign, 7);
+  battle.turn = 5;
   battle.log = [
-    'Castle Siege — batter the walls or storm the gate bridge.',
-    'Lira promotes to Falcon Knight! Sky Rend is armed.',
-    'Malachar enrages on his throne. He will not retreat.',
+    'Ashen Terraces — seize the ember shrine on the high plateau.',
+    'Tomas promotes to Sniper! Deadeye is armed on the high ground.',
+    'Red arrows telegraph every foe — plan around the intents, then strike.',
   ];
-  const rowan = place(battle, byCls(battle, 'player', 'blade').id, 6, 5, 22);
-  const sera = place(battle, byCls(battle, 'player', 'spear').id, 5, 6, 24);
-  const tomas = place(battle, byCls(battle, 'player', 'archer').id, 1, 8, 19);
-  const mira = place(battle, byCls(battle, 'player', 'mage').id, 9, 6, 16);
-  const lira = place(battle, byCls(battle, 'player', 'falcon').id, 7, 4, 21);
-  const corin = place(battle, byCls(battle, 'player', 'sorcerer').id, 8, 5, 18);
-  const boss = place(battle, byCls(battle, 'enemy', 'boss').id, 8, 1, 16);
+  const rowan = place(battle, byCls(battle, 'player', 'blade').id, 6, 6, 21);
+  const sera = place(battle, byCls(battle, 'player', 'spear').id, 5, 7, 23);
+  const tomas = place(battle, byCls(battle, 'player', 'sniper').id, 5, 1, 20);
+  const mira = place(battle, byCls(battle, 'player', 'mage').id, 9, 5, 16);
+  const lira = place(battle, byCls(battle, 'player', 'falcon').id, 10, 3, 20);
+  const corin = place(battle, byCls(battle, 'player', 'sorcerer').id, 8, 6, 17);
+  const boss = place(battle, byCls(battle, 'enemy', 'boss').id, 8, 1, 18);
   checkBossPhase(boss);
-  place(battle, byCls(battle, 'enemy', 'armor', 0).id, 6, 2, 22);
-  place(battle, byCls(battle, 'enemy', 'armor', 1).id, 8, 2, 25);
-  place(battle, byCls(battle, 'enemy', 'healer').id, 7, 2, 18);
-  place(battle, byCls(battle, 'enemy', 'darkmage').id, 5, 1, 15);
-  place(battle, byCls(battle, 'enemy', 'archer').id, 10, 1, 19);
-  const eSpear = place(battle, byCls(battle, 'enemy', 'spear').id, 7, 3, 17);
-  // Siege damage already done: the west wall is cracked and near falling.
-  mira.x = 6; mira.y = 5;
-  attackBreakable(battle.map, battle.units, mira, 6, 3);
-  mira.x = 9; mira.y = 6;
-  rowan.x = 6; rowan.y = 5;
-  battle.reinforcementsPending = battle.reinforcementsPending.filter((r) => r.turn > 4);
-  tomas.acted = false;
+  place(battle, byCls(battle, 'enemy', 'armor').id, 6, 1, 24);
+  place(battle, byCls(battle, 'enemy', 'healer').id, 9, 0, 18);
+  place(battle, byCls(battle, 'enemy', 'archer').id, 4, 4, 17);
+  place(battle, byCls(battle, 'enemy', 'mage').id, 9, 2, 15);
+  const eSpear = place(battle, byCls(battle, 'enemy', 'spear').id, 6, 3, 13);
+  place(battle, byCls(battle, 'enemy', 'blade').id, 6, 5, 19);
+  place(battle, byCls(battle, 'enemy', 'pegasus').id, 11, 4, 16);
+  place(battle, byCls(battle, 'enemy', 'darkmage').id, 8, 4, 14);
+  // The terrace edge has already claimed its toll: one emberglass
+  // sheet shattered into rubble, its neighbour cracked and pulsing.
+  shatterEmberglass(battle.map, battle.units, 7, 3, []);
+  crackEmberglass(battle.map, 8, 3, []);
+  battle.stats.shatters = 1;
+  battle.reinforcementsPending = battle.reinforcementsPending.filter((r) => r.turn > 5);
   mira.acted = true;
-  recordReplayEvent(battle, 'Lira promotes to Falcon Knight!');
-  recordReplayEvent(battle, 'Mira cracks the west castle wall.');
-  snapshotBattle(battle, 'Turn 6 · the breach');
-  lira.x = 7; lira.y = 4;
-  snapshotBattle(battle, 'Turn 6 · Sky Rend');
+  recordReplayEvent(battle, 'Tomas promotes to Sniper on the high plateau!');
+  recordReplayEvent(battle, 'Emberglass shatters on the terrace edge.');
+  recordReplayEvent(battle, 'Enemy intents telegraph six strikes — the banner holds the steps.');
+  snapshotBattle(battle, 'Turn 5 · the terraces');
+  lira.x = 10; lira.y = 3;
+  snapshotBattle(battle, 'Turn 5 · Deadeye');
 
   if (name === 'victory') {
-    battle.turn = 11;
-    battle.stats = { kills: 10, damageDealt: 238, damageTaken: 64, heals: 26, levelUps: ['Rowan', 'Sera'], playerDeaths: 0, promotions: ['Lira → Falcon Knight', 'Corin → Sorcerer'], breaks: 2 };
-    recordReplayEvent(battle, 'The west wall falls — rubble where the wall stood!');
-    recordReplayEvent(battle, 'Lira seizes the throne. Malachar falls.');
+    battle.turn = 12;
+    battle.stats = { kills: 11, damageDealt: 264, damageTaken: 71, heals: 30, levelUps: ['Rowan', 'Sera'], playerDeaths: 0, promotions: ['Tomas → Sniper', 'Lira → Falcon Knight'], breaks: 0, shatters: 2 };
+    recordReplayEvent(battle, 'Tomas strikes downhill — high ground tells!');
+    recordReplayEvent(battle, 'Lira seizes the ember shrine. Malachar falls.');
     for (const foe of battle.units.filter((u) => u.side === 'enemy')) { foe.alive = false; foe.hp = 0; }
-    lira.x = 7; lira.y = 1;
+    lira.x = 8; lira.y = 0;
     finishBattle(battle, 'victory');
     return { campaign, battle, screen: 'summary', help: false, replayIndex: 1 };
   }
 
-  // Cover: the promotion moment inside the siege. Lira the new Falcon
-  // Knight hovers over the gate bridge, Sky Rend armed, forecast open
-  // against the gate spear; Corin the Sorcerer steadies her within bond
-  // range; Tomas crews the ballista; the west wall cracks; Malachar
-  // burns enraged above the throne. Gold trim keeps every unit large
-  // and readable, and the forecast names Sky Rend, the bond and tier-2
-  // mastery — nothing hidden.
-  lira.movedTiles = 5;
-  lira.skillArmed = true;
-  battle.selectedId = lira.id;
+  // Cover: the promotion moment on the terraces. Tomas the new Sniper
+  // stands on the ▲▲ plateau, Deadeye armed, forecast open downhill
+  // against a spearman standing on emberglass — the card names High
+  // ground, Deadeye, tier-2 mastery and the cracking glass. Around
+  // him the red intent arrows telegraph the whole enemy phase: the
+  // armor beside him, the blade about to strike Rowan, the pegasus
+  // diving Lira, the healer mending the enraged warlord. The intent
+  // threat-zone shades the ground those arrows can reach.
+  tomas.skillArmed = true;
+  battle.selectedId = tomas.id;
   battle.mode = 'forecast';
   battle.undo = { x: 6, y: 9 };
   battle.forecastTargetId = eSpear.id;
   battle.cursor = { x: eSpear.x, y: eSpear.y };
   battle.floats = [
-    { x: lira.x, y: lira.y, text: 'PROMOTED: FALCON KNIGHT!', color: '#f2c14e', age: 0.35, life: 2 },
+    { x: tomas.x, y: tomas.y, text: 'HIGH GROUND ▲▲', color: '#f2c14e', age: 0.3, life: 2 },
     { x: boss.x, y: boss.y, text: 'ENRAGED', color: '#ff9d45', age: 0.5, life: 1.8 },
-    { x: 6, y: 3, text: 'WALL CRACKED!', color: '#ffd94d', age: 0.7, life: 1.7 },
+    { x: 7, y: 3, text: 'EMBERGLASS SHATTERED!', color: '#ff9d45', age: 0.7, life: 1.7 },
   ];
   return {
-    campaign, battle, screen: 'battle', help: false,
-    levelUpBanner: { text: 'Lira: Pegasus Knight → Falcon Knight — Sky Rend!', life: 3 },
+    campaign, battle, screen: 'battle', help: false, showThreat: true, showIntents: true,
+    levelUpBanner: { text: 'Tomas: Archer → Sniper — Deadeye!', life: 3 },
   };
 }

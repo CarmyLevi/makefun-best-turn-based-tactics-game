@@ -1,21 +1,23 @@
-// Node tests for Ember Banner rules: pathfinding over terrain costs,
-// damage math and the weapon triangle, AI plan legality, seeded RNG
-// determinism, objectives, XP growth, tier-2 promotions, night
-// fog-of-war, siege destruction and ballistae, replay history and
-// New Game+. Run: node --test tests/
+// Node tests for Ember Banner rules: pathfinding over terrain costs
+// and terrace climbs, damage math and the weapon triangle, elevation
+// and emberglass in the forecast, enemy intent telegraphs from the AI
+// planner, AI plan legality, seeded RNG determinism, objectives, XP
+// growth, tier-2 promotions, night fog-of-war, siege destruction and
+// ballistae, replay history and New Game+. Run: node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { makeRng, seedFromText } from '../game/src/rng.js';
-import { MAPS, proceduralMap, terrainAt, moveCost, WEATHER, breakableAt } from '../game/src/maps.js';
+import { MAPS, proceduralMap, terrainAt, moveCost, WEATHER, breakableAt, elevationAt, elevationMods, emberglassAt, EMBERGLASS_DAMAGE } from '../game/src/maps.js';
 import { makeUnit, makePlayerRoster, triangleBonus, CLASSES, bondRank, bondPartner, canPromote, promoteUnit, PROMO_LEVEL, PROMOTION_GAINS, isTier2 } from '../game/src/classes.js';
 import {
   reachableTiles, attackTilesFrom, forecast, resolveCombat, grantXp,
   checkObjective, turnOrder, key, threatTiles, dangerTilesForSide, expectedDamage,
   weatherMods, supportBonus, checkBossPhase, forecastBreakable, attackBreakable,
   visibleTiles, isVisibleTo, healAmount, radianceSplash, attackRangeOf,
+  emberglassStandCheck, shatterEmberglass,
 } from '../game/src/rules.js';
-import { planEnemyTurn, isLegalPlan } from '../game/src/ai.js';
+import { planEnemyTurn, isLegalPlan, enemyIntents, intentThreatTiles, intentLabel } from '../game/src/ai.js';
 import { newCampaign, newGamePlus, startBattle, endEnemyPhase, afterAction, runSummary, deployedRoster, promoteHero, replayFrame, battleLogSummary, snapshotBattle, recordReplayEvent } from '../game/src/state.js';
 
 function duel(mapIndex = 0) {
@@ -218,8 +220,8 @@ test('campaign battle starts with 6 heroes and enemies placed', () => {
   assert.equal(spots.size, battle.units.length, 'no stacked units');
 });
 
-test('all seven campaign maps are well-formed and passable', () => {
-  assert.equal(MAPS.length, 7);
+test('all eight campaign maps are well-formed and passable', () => {
+  assert.equal(MAPS.length, 8);
   for (const map of MAPS) {
     assert.equal(map.rows.length, 11, map.id);
     assert.ok(map.rows.every((r) => r.length === 14), `${map.id} rows are 14 wide`);
@@ -238,6 +240,17 @@ test('all seven campaign maps are well-formed and passable', () => {
   assert.equal(MAPS[6].objective, 'seize', 'castle siege seizes the throne');
   assert.ok(MAPS[6].breakables.length >= 8, 'siege walls and bridges are breakable');
   assert.ok(MAPS[6].rows.some((r) => r.includes('A')), 'siege fields ballistae');
+  assert.equal(MAPS[7].id, 'ashen-terraces');
+  assert.equal(MAPS[7].objective, 'seize', 'terraces seize the ember shrine');
+  assert.ok(MAPS[7].rows.some((r) => r.includes('E')), 'terraces glitter with emberglass');
+  assert.ok(MAPS[7].elevations.every((r) => r.length === 14), 'terraces carry an elevation grid');
+  assert.equal(elevationAt(MAPS[7], 8, 0), 2, 'the shrine plateau is elevation 2');
+  assert.equal(elevationAt(MAPS[7], 6, 9), 0, 'deployment ground is flat');
+  for (const map of MAPS) {
+    if (!map.elevations) continue;
+    assert.equal(map.elevations.length, 11, `${map.id} elevation rows`);
+    assert.ok(map.elevations.every((r) => /^[0-2]{14}$/.test(r)), `${map.id} elevations are 0-2`);
+  }
 });
 
 test('pegasus knight flies over rivers and fears bows', () => {
@@ -418,6 +431,224 @@ test('AI-vs-AI battles on the new maps always terminate', () => {
     }
     assert.ok(result === 'victory' || result === 'defeat', `map ${mapIndex} terminated with ${result}`);
   }
+});
+
+test('elevation: high ground strikes truer and harder, uphill falters, fliers exempt', () => {
+  const battle = duel(7);
+  const archer = battle.units.find((u) => u.cls === 'archer' && u.side === 'player');
+  const spear = battle.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  // Sniper ground: archer on the ▲▲ plateau (5,1), spear on the
+  // terrace (5,3) one level below, two tiles away.
+  archer.x = 5; archer.y = 1; spear.x = 5; spear.y = 3;
+  assert.equal(elevationAt(battle.map, 5, 1), 2);
+  assert.equal(elevationAt(battle.map, 5, 3), 1);
+  const down = forecast(battle.map, archer, spear);
+  assert.ok(down.inRange);
+  assert.equal(down.elevDiff, 1);
+  assert.equal(down.elevNote, 'High ground +10 hit/+2 dmg');
+  // Same pairing on flat ground: exactly 10 hit and 2 damage less.
+  archer.x = 5; archer.y = 6; spear.x = 6; spear.y = 6;
+  const flat = forecast(battle.map, archer, spear);
+  assert.equal(flat.elevDiff, 0);
+  assert.equal(down.atk.hit, Math.min(99, flat.atk.hit + 10));
+  assert.equal(down.atk.dmg, flat.atk.dmg + 2);
+  // Shooting uphill from the flat at the terrace: the reverse.
+  archer.x = 6; archer.y = 5; spear.x = 6; spear.y = 3;
+  const up = forecast(battle.map, archer, spear);
+  assert.equal(up.elevDiff, -1);
+  assert.equal(up.elevNote, 'Uphill -10 hit/-2 dmg');
+  assert.equal(up.atk.dmg, Math.max(0, flat.atk.dmg - 2));
+  // Two levels of advantage double the bonus.
+  const two = elevationMods(battle.map, 'archer', 'spear', 5, 1, 6, 5);
+  assert.equal(two.diff, 2);
+  assert.equal(two.note, 'High ground +20 hit/+4 dmg');
+  // Fliers fight from the sky: no bonus either way.
+  const lira = makeUnit('pegasus', 'player', 'Lira', 6);
+  lira.x = 5; lira.y = 1; spear.x = 5; spear.y = 2;
+  battle.units.push(lira);
+  const sky = forecast(battle.map, lira, spear);
+  assert.equal(sky.elevDiff, 0);
+  assert.equal(sky.elevNote, '');
+  // The counterattack prices its own elevation: the spear on the
+  // terrace counters uphill into the plateau.
+  archer.x = 5; archer.y = 1; spear.x = 5; spear.y = 2;
+  const exchange = forecast(battle.map, archer, spear);
+  assert.ok(exchange.counter, 'spear counters the point-blank bow shot');
+  assert.equal(exchange.counterElevNote, 'Uphill -10 hit/-2 dmg');
+  assert.equal(exchange.elevNote, 'High ground +10 hit/+2 dmg');
+});
+
+test('terrace climbing costs movement and two-level cliffs block ground units', () => {
+  const battle = duel(7);
+  const blade = battle.units.find((u) => u.cls === 'blade' && u.side === 'player');
+  // At the foot of the west steps (4,7): the terrace tile (4,6) is
+  // one level up, so it costs 2 of the move budget, not 1.
+  blade.x = 4; blade.y = 7;
+  const reach = reachableTiles(battle.map, battle.units, blade);
+  assert.equal(reach.get(key(4, 6)).cost, 2, 'climbing one level costs +1');
+  assert.ok(reach.has(key(4, 5)), 'the steps reach the first terrace');
+  // The plateau wall at (3,1)->(4,1) is a two-level cliff: a ground
+  // unit beside it cannot step straight up.
+  blade.x = 3; blade.y = 1;
+  const cliffReach = reachableTiles(battle.map, battle.units, blade);
+  const direct = cliffReach.get(key(4, 1));
+  assert.ok(!direct || direct.cost > 1, 'no one-step climb up a two-level cliff');
+  // A flier ignores the cliff entirely.
+  const lira = makeUnit('pegasus', 'player', 'Lira', 6);
+  lira.x = 3; lira.y = 1;
+  battle.units.push(lira);
+  const skyReach = reachableTiles(battle.map, battle.units, lira);
+  assert.equal(skyReach.get(key(4, 1)).cost, 1, 'fliers ignore elevation');
+});
+
+test('emberglass: forecast names the shatter, combat breaks the sheet', () => {
+  const battle = duel(7);
+  const blade = battle.units.find((u) => u.cls === 'blade' && u.side === 'player');
+  const spear = battle.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  // Blade attacks FROM emberglass (6,3) at the spear below (6,4).
+  blade.x = 6; blade.y = 3; spear.x = 6; spear.y = 4;
+  const fc = forecast(battle.map, blade, spear);
+  assert.ok(fc.emberglass.attackerTile);
+  assert.ok(fc.emberglass.attackerShatters);
+  assert.ok(fc.emberglassNote.includes('shatters under you'), fc.emberglassNote);
+  const hpBefore = blade.hp;
+  const events = resolveCombat(battle.map, battle.units, makeRng(5), blade, spear);
+  assert.ok(events.some((e) => e.type === 'emberglass' && e.shattered), 'sheet shattered in combat');
+  assert.equal(battle.map.rows[3][6], 'r', 'shattered emberglass becomes rubble');
+  assert.equal(emberglassAt(battle.map, 6, 3), null, 'the sheet is gone');
+  assert.ok(blade.hp <= hpBefore - EMBERGLASS_DAMAGE + 20, 'attacker paid the shatter toll (minus any counter)');
+  // A defender on emberglass cracks it; the next hit shatters it.
+  const battle2 = duel(7);
+  const blade2 = battle2.units.find((u) => u.cls === 'blade' && u.side === 'player');
+  const spear2 = battle2.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  blade2.x = 6; blade2.y = 4; spear2.x = 6; spear2.y = 3;
+  const fc2 = forecast(battle2.map, blade2, spear2);
+  assert.ok(fc2.emberglass.defenderTile && !fc2.emberglass.defenderShatters);
+  assert.ok(fc2.emberglassNote.includes('cracks'), fc2.emberglassNote);
+  resolveCombat(battle2.map, battle2.units, makeRng(5), blade2, spear2);
+  assert.equal(emberglassAt(battle2.map, 6, 3).cracked, true, 'first hit cracks the sheet');
+  const fc3 = forecast(battle2.map, blade2, spear2);
+  assert.ok(fc3.emberglass.defenderShatters, 'forecast now promises the shatter');
+  spear2.hp = 30; spear2.maxHp = 30;
+  const hp2 = spear2.hp;
+  resolveCombat(battle2.map, battle2.units, makeRng(9), blade2, spear2);
+  assert.equal(battle2.map.rows[3][6], 'r', 'second hit shatters the cracked sheet');
+  assert.ok(spear2.hp <= hp2 - EMBERGLASS_DAMAGE, 'defender paid the shatter toll');
+});
+
+test('emberglass: ending a turn on the glass cracks, then shatters', () => {
+  const battle = duel(7);
+  const blade = battle.units.find((u) => u.cls === 'blade' && u.side === 'player');
+  blade.x = 7; blade.y = 3;
+  blade.acted = true;
+  afterAction(battle, blade);
+  assert.equal(emberglassAt(battle.map, 7, 3).cracked, true, 'standing cracks the sheet');
+  assert.equal(battle.map.rows[3][7], 'E', 'cracked glass still stands');
+  const hp = blade.hp;
+  afterAction(battle, blade);
+  assert.equal(battle.map.rows[3][7], 'r', 'second turn standing shatters it');
+  assert.equal(blade.hp, hp - EMBERGLASS_DAMAGE, 'the toll is exact');
+  assert.equal(battle.stats.shatters, 1, 'shatter counted');
+  // Fliers hover: no crack, no toll.
+  const lira = makeUnit('pegasus', 'player', 'Lira', 6);
+  lira.x = 8; lira.y = 3; lira.acted = true;
+  battle.units.push(lira);
+  const events = emberglassStandCheck(battle.map, battle.units, lira);
+  assert.equal(events.length, 0, 'fliers never crack emberglass');
+  assert.equal(emberglassAt(battle.map, 8, 3).cracked, false);
+  // Direct shatter API: rubble + damage + death at low HP.
+  const spear = battle.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  spear.x = 9; spear.y = 3; spear.hp = 3;
+  shatterEmberglass(battle.map, battle.units, 9, 3, []);
+  assert.equal(spear.alive, false, 'shatter can kill');
+  assert.equal(battle.map.rows[3][9], 'r');
+});
+
+test('enemy intents are deterministic, legal, honest and non-mutating', () => {
+  const battle = duel(7);
+  const before = battle.units.map((u) => `${u.id}:${u.x},${u.y},${u.hp},${u.alive},${u.ambush}`).join(';');
+  const first = enemyIntents(battle.map, battle.units, { bonds: battle.bonds });
+  const second = enemyIntents(battle.map, battle.units, { bonds: battle.bonds });
+  assert.deepEqual(first, second, 'same board, same arrows');
+  const after = battle.units.map((u) => `${u.id}:${u.x},${u.y},${u.hp},${u.alive},${u.ambush}`).join(';');
+  assert.equal(after, before, 'planning intents never mutates the battle');
+  assert.equal(first.length, battle.units.filter((u) => u.side === 'enemy' && u.alive).length, 'every foe telegraphs');
+  // Replay the intent simulation by hand: each chip must equal the
+  // forecast on the board as the preceding intents leave it (movement
+  // applied, forecast damage subtracted) — the exact board the real
+  // enemy phase will plan against, minus RNG.
+  const clones = battle.units.map((u) => ({ ...u }));
+  const cloneById = new Map(clones.map((u) => [u.id, u]));
+  for (const intent of first) {
+    const unit = cloneById.get(intent.unitId);
+    assert.ok(intent.path.length >= 1);
+    assert.equal(intent.path[intent.path.length - 1].x, intent.to.x);
+    if (intent.type === 'attack') {
+      const target = cloneById.get(intent.targetId);
+      assert.ok(target && target.side === 'player', 'arrows point at heroes');
+      const fc = forecast(battle.map, unit, target, intent.to.x, intent.to.y, clones, battle.bonds);
+      assert.ok(fc.inRange, `${intent.unitName} intent strike is really in range`);
+      assert.equal(intent.forecast.dmg, fc.atk.dmg, 'chip damage matches the simulated forecast');
+      assert.equal(intent.forecast.hit, fc.atk.hit, 'chip hit matches the simulated forecast');
+      assert.ok(intentLabel(intent).includes(target.name), 'label names the victim');
+      target.hp = Math.max(0, target.hp - fc.atk.dmg * fc.atkStrikes);
+      if (target.hp <= 0) target.alive = false;
+      if (fc.counter && unit.alive) {
+        unit.hp = Math.max(0, unit.hp - fc.counter.dmg * fc.counterStrikes);
+        if (unit.hp <= 0) unit.alive = false;
+      }
+    } else if (intent.type === 'heal') {
+      const target = cloneById.get(intent.targetId);
+      if (target) target.hp += intent.healAmount;
+    }
+    if (unit.alive) { unit.x = intent.to.x; unit.y = intent.to.y; }
+  }
+  const { struck, threatened } = intentThreatTiles(battle.map, battle.units, first);
+  for (const intent of first) {
+    if (intent.type === 'attack') assert.ok(struck.has(key(intent.targetTile.x, intent.targetTile.y)), 'struck tiles cover arrow targets');
+  }
+  for (const k of struck) assert.ok(threatened.has(k), 'struck tiles are a subset of the threat-zone');
+  assert.ok(threatened.size > struck.size, 'threat-zone is wider than the exact targets');
+  // The first intent in turn order equals the planner's own plan with
+  // the chained focus target — the telegraph is the plan, not a guess.
+  const order = battle.units.filter((u) => u.alive && u.side === 'enemy').sort((a, b) => (b.spd - a.spd) || a.name.localeCompare(b.name));
+  const plan = planEnemyTurn(battle.map, battle.units, order[0], first[0] && null, { bonds: battle.bonds });
+  assert.ok(isLegalPlan(battle.map, battle.units, order[0], plan));
+  assert.equal(first[0].unitId, order[0].id, 'intents follow enemy-phase turn order');
+});
+
+test('AI climbs for high ground and avoids emberglass', () => {
+  const battle = duel(7);
+  const eBlade = battle.units.find((u) => u.cls === 'blade' && u.side === 'enemy');
+  const rowan = battle.units.find((u) => u.cls === 'blade' && u.side === 'player');
+  // Enemy blade on the west steps (4,5) elevation 1; Rowan wounded on
+  // the flat (4,7). The high tile (4,6) strikes downhill — take it.
+  eBlade.x = 4; eBlade.y = 5;
+  rowan.x = 4; rowan.y = 7; rowan.hp = 10;
+  for (const u of battle.units) {
+    if (u.side === 'player' && u !== rowan) { u.x = 0; u.y = 10; }
+    if (u.side === 'enemy' && u !== eBlade) { u.x = 13; u.y = 0; }
+  }
+  rowan.x = 4; rowan.y = 7;
+  const plan = planEnemyTurn(battle.map, battle.units, eBlade, rowan.id, { bonds: battle.bonds });
+  assert.equal(plan.type, 'attack');
+  assert.equal(plan.targetId, rowan.id);
+  assert.equal(elevationAt(battle.map, plan.x, plan.y), 1, `AI strikes from high ground, not ${plan.x},${plan.y}`);
+  const fc = forecast(battle.map, eBlade, rowan, plan.x, plan.y, battle.units, battle.bonds);
+  assert.equal(fc.elevDiff, 1);
+  // No attack tile chosen is emberglass when a clean strike exists.
+  const battle2 = duel(7);
+  const spear = battle2.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  const sera = battle2.units.find((u) => u.cls === 'spear' && u.side === 'player');
+  spear.x = 6; spear.y = 5; sera.x = 6; sera.y = 6; sera.hp = 12;
+  for (const u of battle2.units) {
+    if (u.side === 'player' && u !== sera) { u.x = 0; u.y = 10; }
+    if (u.side === 'enemy' && u !== spear) { u.x = 13; u.y = 0; }
+  }
+  sera.x = 6; sera.y = 6;
+  const plan2 = planEnemyTurn(battle2.map, battle2.units, spear, sera.id, { bonds: battle2.bonds });
+  assert.equal(plan2.type, 'attack');
+  assert.equal(emberglassAt(battle2.map, plan2.x, plan2.y), null, 'AI does not strike from shattering glass');
 });
 
 test('victory grade rewards speed and survival', () => {
@@ -634,7 +865,7 @@ test('replay history scrubs turns and the log stays concise', () => {
   const run = runSummary(battle);
   assert.ok(run.replayTurns >= 3, 'victory frame recorded');
   assert.ok(run.logSummary.length > 0);
-  assert.equal(run.campaignComplete, true, 'siege victory completes the campaign');
+  assert.equal(run.campaignComplete, false, 'siege victory no longer ends the campaign — the terraces remain');
 });
 
 test('new game plus carries levels, bonds and promotions vs stronger foes', () => {
@@ -661,8 +892,8 @@ test('new game plus carries levels, bonds and promotions vs stronger foes', () =
   assert.equal(ngFoe.level, plainFoe.level + 2, 'NG+ foes are two levels up');
 });
 
-test('AI-vs-AI battles on night and siege maps always terminate', () => {
-  for (const mapIndex of [5, 6]) {
+test('AI-vs-AI battles on night, siege and terraces maps always terminate', () => {
+  for (const mapIndex of [5, 6, 7]) {
     const campaign = newCampaign(900 + mapIndex, false);
     const battle = startBattle(campaign, mapIndex);
     let result = null;

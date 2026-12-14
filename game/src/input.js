@@ -1,11 +1,12 @@
 // Mouse and keyboard input for Ember Banner. Clicks select units, preview
 // paths, move, open the damage forecast and confirm strikes; siege walls
 // and bridges open their own battering forecast; deploy cards carry gold
-// promotion badges; the victory replay scrubs with , and . keys. The
-// keyboard mirrors all of it (cursor keys, Tab to cycle, Enter to
-// confirm, Esc to undo a move before acting). This module decides what
-// an input means and calls hooks for anything animated; rules stay in
-// rules.js.
+// promotion badges; the victory replay scrubs with , and . keys. T
+// toggles the intent threat-zone (tiles next phase's arrows can reach),
+// I toggles the enemy intent arrows themselves. The keyboard mirrors all
+// of it (cursor keys, Tab to cycle, Enter to confirm, Esc to undo a move
+// before acting). This module decides what an input means and calls
+// hooks for anything animated; rules stay in rules.js.
 
 import { pixelToTile, computeButtons, deployCardRects, promoRects } from './render.js';
 import { reachableTiles, canAttackFrom, forecastBreakable, unitAt, key } from './rules.js';
@@ -214,6 +215,9 @@ export function handleKey(view, hooks, event) {
   const moves = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0], w: [0, -1], s: [0, 1], a: [-1, 0], d: [1, 0] };
   if (k === 'p' || k === 'P') { hooks.button('save'); return true; }
   if (k === 't' || k === 'T') { view.showThreat = !view.showThreat; return true; }
+  // I toggles the enemy intent arrows (on by default): the red
+  // telegraphs showing exactly what each foe plans to do next phase.
+  if (k === 'i' || k === 'I') { view.showIntents = view.showIntents === false ? true : false; return true; }
   if (moves[k]) {
     const [dx, dy] = moves[k];
     cursor.x = Math.max(0, Math.min(13, cursor.x + dx));

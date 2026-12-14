@@ -1,13 +1,14 @@
-// Battle rules for Ember Banner: Dijkstra movement over terrain costs,
-// attack ranges, the damage forecast the player confirms against (weather,
-// support, bonds, tier-2 skills, ballistae and night fog-of-war included,
-// nothing hidden), combat resolution with counters and follow-up strikes,
-// terrain destruction for siege walls and bridges, the warlord's second
-// wind, and XP/level growth with promotion readiness. Pure functions over
-// plain unit objects, so the node tests exercise the exact code the
-// browser runs.
+// Battle rules for Ember Banner: Dijkstra movement over terrain costs
+// and terrace climbs, attack ranges, the damage forecast the player
+// confirms against (weather, support, bonds, tier-2 skills, ballistae,
+// night fog-of-war, elevation and emberglass included, nothing hidden),
+// combat resolution with counters and follow-up strikes, terrain
+// destruction for siege walls and bridges, emberglass shattering, the
+// warlord's second wind, and XP/level growth with promotion readiness.
+// Pure functions over plain unit objects, so the node tests exercise
+// the exact code the browser runs.
 
-import { MAP_W, MAP_H, terrainAt, terrainChar, moveCost, WEATHER, breakableAt, setTerrainChar, BREAKABLE_KINDS, isBallistaTile } from './maps.js';
+import { MAP_W, MAP_H, terrainAt, terrainChar, moveCost, WEATHER, breakableAt, setTerrainChar, BREAKABLE_KINDS, isBallistaTile, elevationAt, elevationMods, isFlierCls, emberglassAt, EMBERGLASS_DAMAGE } from './maps.js';
 import { classOf, weaponOf, triangleBonus, effectivenessBonus, isMagicWeapon, bondPartner, bondKey, bondRank, baseClassOf, isTier2, siegeBonus, TIER2_CRIT, PROMO_LEVEL } from './classes.js';
 import { rollPercent } from './rng.js';
 
@@ -36,8 +37,16 @@ export function reachableTiles(map, units, unit) {
       const nx = cur.x + dx;
       const ny = cur.y + dy;
       if (nx < 0 || ny < 0 || nx >= MAP_W || ny >= MAP_H) continue;
-      const step = moveCost(map, nx, ny, unit.cls);
+      let step = moveCost(map, nx, ny, unit.cls);
       if (step >= 90) continue;
+      // Terrace climbing: one level up costs +1 movement, a two-level
+      // cliff is impassable for ground units (take the steps or fly).
+      // Dropping down is free — gravity helps. Fliers ignore height.
+      if (!isFlierCls(unit.cls)) {
+        const climb = elevationAt(map, nx, ny) - elevationAt(map, cur.x, cur.y);
+        if (climb >= 2) continue;
+        if (climb === 1) step += 1;
+      }
       const occupant = unitAt(units, nx, ny);
       if (occupant && occupant.side !== unit.side) continue;
       const cost = cur.cost + step;
@@ -189,12 +198,19 @@ export function supportBonus(units, attacker, fromX, fromY, bonds = null) {
 function strikeStats(map, attacker, defender, opts = {}) {
   const weapon = weaponOf(attacker);
   const tri = triangleBonus(classOf(attacker).weapon, classOf(defender).weapon);
-  const terrain = terrainAt(map, defender.x, defender.y);
+  const fromX = opts.fromX !== undefined ? opts.fromX : attacker.x;
+  const fromY = opts.fromY !== undefined ? opts.fromY : attacker.y;
+  const toX = opts.toX !== undefined ? opts.toX : defender.x;
+  const toY = opts.toY !== undefined ? opts.toY : defender.y;
+  const terrain = terrainAt(map, toX, toY);
   const magic = isMagicWeapon(classOf(attacker).weapon);
   const guard = magic ? defender.res : defender.def;
   const terrainDef = opts.pierce ? 0 : terrain.def;
   const dist = opts.dist !== undefined ? opts.dist : manhattan(attacker, defender);
   const weather = weatherMods(map, attacker, defender, dist);
+  // Elevation: high ground +10 hit/+2 dmg per level, uphill the reverse,
+  // fliers exempt on both sides (see maps.elevationMods).
+  const elev = elevationMods(map, attacker.cls, defender.cls, fromX, fromY, toX, toY);
   const support = opts.support || { hit: 0, dmg: 0 };
   const skillId = classOf(attacker).skill.id;
   const armed = Boolean(attacker.skillArmed) && !opts.isCounterSkillSpent;
@@ -208,9 +224,10 @@ function strikeStats(map, attacker, defender, opts = {}) {
   if (armed && skillId === 'inferno' && !opts.isCounter) dmg += 3;
   if (armed && skillId === 'soulrend' && !opts.isCounter) dmg += 3;
   if (opts.ballista) dmg += 5;
+  dmg += elev.dmg;
   dmg = Math.max(0, dmg);
   const avoid = defender.spd * 2 + defender.luck + terrain.avo;
-  let hitBonus = 0;
+  let hitBonus = elev.hit;
   if (armed && skillId === 'deadeye' && !opts.isCounter) hitBonus += 15;
   if (opts.ballista) hitBonus -= 5;
   const hit = Math.max(5, Math.min(99, weapon.hit + attacker.skl * 2 + tri.hit + weather.hit + support.hit + hitBonus - avoid));
@@ -220,7 +237,11 @@ function strikeStats(map, attacker, defender, opts = {}) {
   if (armed && skillId === 'flurry' && !opts.isCounter) crit += 20;
   if (armed && skillId === 'deadeye' && !opts.isCounter) crit += 20;
   crit = Math.max(0, Math.min(60, crit));
-  return { dmg, hit, crit, tri: tri.label, terrainName: terrain.name, magic, weatherNote: weather.note, tier2: isTier2(attacker), ballista: Boolean(opts.ballista) };
+  return {
+    dmg, hit, crit, tri: tri.label, terrainName: terrain.name, magic,
+    weatherNote: weather.note, tier2: isTier2(attacker), ballista: Boolean(opts.ballista),
+    elevDiff: elev.diff, elevNote: elev.note, attackerElev: elev.attackerElev, defenderElev: elev.defenderElev,
+  };
 }
 
 // The forecast shown before confirming: damage per strike, hit and crit
@@ -240,7 +261,7 @@ export function forecast(map, attacker, defender, fromX = attacker.x, fromY = at
   const chargeBonus = attacker.skillArmed && (aSkill === 'charge' || aSkill === 'crusade') && attacker.movedTiles >= 3;
   const diveBonus = attacker.skillArmed && ((aSkill === 'dive' && attacker.movedTiles >= 4) || (aSkill === 'skyrend' && attacker.movedTiles >= 3));
   const support = supportBonus(units, attacker, fromX, fromY, bonds);
-  const atk = strikeStats(map, attacker, defender, { pierce, chargeBonus, diveBonus, support, dist, ballista });
+  const atk = strikeStats(map, attacker, defender, { pierce, chargeBonus, diveBonus, support, dist, ballista, fromX, fromY, toX: defender.x, toY: defender.y });
   const atkStrikes = attacker.spd - defender.spd >= 4 ? 2 : 1;
   const dRange = attackRangeOf(defender, map, defender.x, defender.y);
   const counterBallista = Boolean(dRange.ballista);
@@ -253,7 +274,7 @@ export function forecast(map, attacker, defender, fromX = attacker.x, fromY = at
     const riposteBonus = dSkill === 'riposte' && defender.skillArmed;
     const counterPierce = defender.skillArmed && (dSkill === 'pierce' || dSkill === 'phalanx');
     const counterSupport = supportBonus(units, defender, defender.x, defender.y, bonds);
-    counter = strikeStats(map, defender, attacker, { riposteBonus, pierce: counterPierce, support: counterSupport, dist, isCounter: true, ballista: counterBallista });
+    counter = strikeStats(map, defender, attacker, { riposteBonus, pierce: counterPierce, support: counterSupport, dist, isCounter: true, ballista: counterBallista, fromX: defender.x, fromY: defender.y, toX: fromX, toY: fromY });
     counterStrikes = defender.spd - attacker.spd >= 4 ? 2 : 1;
   }
   const expected = (atk.dmg * atkStrikes * atk.hit) / 100;
@@ -269,6 +290,15 @@ export function forecast(map, attacker, defender, fromX = attacker.x, fromY = at
   if (chargeBonus && aSkill === 'crusade') skillNotes.push('Crusade Charge +7, heals 4');
   if (diveBonus && aSkill === 'skyrend') skillNotes.push('Sky Rend +8');
   if (!visible) skillNotes.push('hidden by night fog — move closer to see');
+  // Emberglass, priced in before you commit: attacking from a sheet
+  // shatters it under you (5 damage, tile becomes rubble); a defender
+  // standing on a sheet cracks it, and a cracked sheet shatters.
+  const glassAtk = emberglassAt(map, fromX, fromY);
+  const glassDef = emberglassAt(map, defender.x, defender.y);
+  const emberglassNotes = [];
+  if (glassAtk) emberglassNotes.push(`Emberglass shatters under you: -${EMBERGLASS_DAMAGE} HP, tile → rubble`);
+  if (glassDef && glassDef.cracked) emberglassNotes.push(`Cracked emberglass shatters: foe -${EMBERGLASS_DAMAGE} HP`);
+  else if (glassDef) emberglassNotes.push('Emberglass under foe cracks → shatters -5 HP');
   return {
     inRange,
     visible,
@@ -286,6 +316,20 @@ export function forecast(map, attacker, defender, fromX = attacker.x, fromY = at
     ballista,
     skillNote: skillNotes.join(' · '),
     weatherNote: atk.weatherNote,
+    elevNote: atk.elevNote,
+    elevDiff: atk.elevDiff,
+    attackerElev: atk.attackerElev,
+    defenderElev: atk.defenderElev,
+    counterElevNote: counter ? counter.elevNote : '',
+    emberglass: {
+      attackerTile: Boolean(glassAtk),
+      defenderTile: Boolean(glassDef),
+      defenderCracked: Boolean(glassDef && glassDef.cracked),
+      damage: EMBERGLASS_DAMAGE,
+      attackerShatters: Boolean(glassAtk),
+      defenderShatters: Boolean(glassDef && glassDef.cracked),
+    },
+    emberglassNote: emberglassNotes.join(' · '),
     bossPhase2: defender.cls === 'boss' && defender.phase2,
   };
 }
@@ -362,10 +406,70 @@ export function checkBossPhase(unit) {
   return true;
 }
 
+// Emberglass: volcanic glass that cannot bear a fight. Attacking from
+// a sheet shatters it under the attacker after the exchange; being
+// struck on a sheet cracks it; a cracked sheet shatters on the next
+// hit or when a unit ends its turn standing on it. Shattering deals
+// EMBERGLASS_DAMAGE to the unit on the tile and turns the tile to
+// rubble. Fliers hover above the glass and never crack it.
+export function shatterEmberglass(map, units, x, y, events = []) {
+  const glass = emberglassAt(map, x, y);
+  if (!glass) return events;
+  glass.shattered = true;
+  setTerrainChar(map, x, y, 'r');
+  const unit = units ? unitAt(units, x, y) : null;
+  let dmg = 0;
+  if (unit && unit.alive && !isFlierCls(unit.cls)) {
+    dmg = Math.min(EMBERGLASS_DAMAGE, unit.hp);
+    unit.hp = Math.max(0, unit.hp - EMBERGLASS_DAMAGE);
+  }
+  events.push({ type: 'emberglass', x, y, to: unit ? unit.id : null, dmg, shattered: true });
+  if (unit && unit.hp <= 0 && unit.alive) killUnit(unit, null, events);
+  return events;
+}
+
+export function crackEmberglass(map, x, y, events = []) {
+  const glass = emberglassAt(map, x, y);
+  if (!glass || glass.cracked) return events;
+  glass.cracked = true;
+  events.push({ type: 'emberglass', x, y, to: null, dmg: 0, shattered: false, cracked: true });
+  return events;
+}
+
+// A unit ending its turn on emberglass: intact glass cracks under its
+// weight; cracked glass gives way. Called by state.afterAction and the
+// enemy-phase driver so both sides obey the same ground.
+export function emberglassStandCheck(map, units, unit) {
+  const events = [];
+  if (!unit || !unit.alive || isFlierCls(unit.cls)) return events;
+  const glass = emberglassAt(map, unit.x, unit.y);
+  if (!glass) return events;
+  if (glass.cracked) return shatterEmberglass(map, units, unit.x, unit.y, events);
+  return crackEmberglass(map, unit.x, unit.y, events);
+}
+
+// After a combat exchange: the attacker's sheet shatters outright
+// (recoil and footwork are too much for glass), the defender's sheet
+// cracks — or shatters if it was already cracked.
+export function emberglassAfterCombat(map, units, attacker, defender) {
+  const events = [];
+  if (attacker && attacker.alive && !isFlierCls(attacker.cls) && emberglassAt(map, attacker.x, attacker.y)) {
+    shatterEmberglass(map, units, attacker.x, attacker.y, events);
+  }
+  if (defender && defender.alive && !isFlierCls(defender.cls)) {
+    const glass = emberglassAt(map, defender.x, defender.y);
+    if (glass) {
+      if (glass.cracked) shatterEmberglass(map, units, defender.x, defender.y, events);
+      else crackEmberglass(map, defender.x, defender.y, events);
+    }
+  }
+  return events;
+}
+
 // Resolve one full exchange. Returns an event list the renderer animates
-// (strike, miss, crit, splash, drain, phase2, death) and mutates HP.
-// Order: attacker, counter if the defender survives and can reach, then
-// follow-up strikes.
+// (strike, miss, crit, splash, drain, phase2, death, emberglass) and
+// mutates HP. Order: attacker, counter if the defender survives and can
+// reach, then follow-up strikes, then the ground itself gives way.
 export function resolveCombat(map, units, rng, attacker, defender, bonds = null) {
   const events = [];
   const fc = forecast(map, attacker, defender, attacker.x, attacker.y, units, bonds);
@@ -412,6 +516,9 @@ export function resolveCombat(map, units, rng, attacker, defender, bonds = null)
   if (attacker.alive && defender.alive && fc.counter && fc.counterStrikes === 2) strike(defender, attacker, fc.counter, true);
   if (attacker.skillArmed) attacker.skillArmed = false;
   if (defender.skillArmed && fc.counter) defender.skillArmed = false;
+  // The ground gives way last: emberglass under either fighter cracks
+  // or shatters exactly as the forecast promised.
+  events.push(...emberglassAfterCombat(map, units, attacker, defender));
   if (checkBossPhase(defender)) events.push({ type: 'phase2', to: defender.id, x: defender.x, y: defender.y });
   if (checkBossPhase(attacker)) events.push({ type: 'phase2', to: attacker.id, x: attacker.x, y: attacker.y });
   return events;
@@ -436,6 +543,8 @@ export function explainMiss(map, attacker, defender) {
   if (map.weather === 'fog' && dist > 1) return 'the fog';
   if (map.weather === 'storm') return 'storm winds';
   if (tri.label === 'disadvantage') return 'weapon triangle';
+  const elev = elevationMods(map, attacker.cls, defender.cls, attacker.x, attacker.y, defender.x, defender.y);
+  if (elev.diff < 0) return 'the uphill shot';
   if (terrain.avo >= 15) return `${terrain.name.toLowerCase()} cover`;
   if (defender.spd >= attacker.spd + 3) return 'too fast';
   return 'a near miss';

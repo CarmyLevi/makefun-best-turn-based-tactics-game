@@ -1,18 +1,28 @@
 // Enemy AI for Ember Banner. Each enemy scores every (tile, target) pair it
-// can reach: expected damage (weather, support, bonds, tier-2 skills and
-// ballista fire priced in by the same forecast the player sees), kill
-// bonuses, focus fire on the ally the squad already hurt, terrain it
-// would end on, and the counterattack it would eat. Hurt enemies fall
-// back to forts; enemy healers mend the most wounded ally in reach;
-// fliers dive, hexers hunt armor, and on Hard the whole squad trades
-// more boldly. Night ambushers hold still in the fog until a hero comes
-// close; siege crews batter walls down when no foe is reachable and race
-// for seize points. Every plan it returns is legal by construction: the
+// can reach: expected damage (weather, support, bonds, tier-2 skills,
+// ballista fire and elevation priced in by the same forecast the player
+// sees), kill bonuses, focus fire on the ally the squad already hurt,
+// terrain it would end on, and the counterattack it would eat. Hurt
+// enemies fall back to forts; enemy healers mend the most wounded ally
+// in reach; fliers dive, hexers hunt armor, and on Hard the whole squad
+// trades more boldly. Night ambushers hold still in the fog until a hero
+// comes close; siege crews batter walls down when no foe is reachable
+// and race for seize points. Ground units climb terraces for high
+// ground and avoid ending a turn on emberglass that would shatter
+// under them. Every plan it returns is legal by construction: the
 // destination comes from reachableTiles and the target from the real
 // attack range, which the node tests verify.
+//
+// The same planner drives the intent telegraphs: enemyIntents() runs
+// planEnemyTurn for every living enemy in turn order over a cloned
+// board, applying each plan's movement and forecast damage before
+// planning the next enemy (focus fire chains exactly as the real enemy
+// phase chains it). The arrows the player sees are therefore the plans
+// the AI would execute if the enemy phase started now — recomputed
+// live whenever the board changes, never decoration.
 
-import { reachableTiles, forecast, forecastBreakable, healAmount, manhattan, key, dangerTilesForSide, visibleTiles } from './rules.js';
-import { terrainAt, MAP_W, MAP_H } from './maps.js';
+import { reachableTiles, forecast, forecastBreakable, healAmount, manhattan, key, dangerTilesForSide, visibleTiles, attackTilesFrom } from './rules.js';
+import { terrainAt, MAP_W, MAP_H, elevationAt, emberglassAt, isFlierCls } from './maps.js';
 import { classOf, baseClassOf } from './classes.js';
 
 export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
@@ -58,7 +68,12 @@ export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
   for (const entry of reach.values()) {
     const end = entry.path[entry.path.length - 1];
     const terrain = terrainAt(map, end.x, end.y);
-    const coverScore = terrain.def * 1.2 + terrain.avo / 12 + Math.max(0, terrain.heal) * 0.6 - (terrain.heal < 0 ? 14 : 0);
+    // High ground is worth holding, and emberglass is a trap: ending
+    // on intact glass cracks it, on cracked glass it shatters for 5.
+    const elevHere = isFlierCls(unit.cls) ? 0 : elevationAt(map, end.x, end.y);
+    const glassHere = !isFlierCls(unit.cls) ? emberglassAt(map, end.x, end.y) : null;
+    const coverScore = terrain.def * 1.2 + terrain.avo / 12 + Math.max(0, terrain.heal) * 0.6 - (terrain.heal < 0 ? 14 : 0)
+      + elevHere * 2.5 - (glassHere ? (glassHere.cracked ? 16 : 8) : 0);
     for (const foe of foes) {
       const fc = forecast(map, unit, foe, end.x, end.y, units, opts.bonds || null);
       if (!fc.inRange) continue;
@@ -82,6 +97,13 @@ export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
       if (fc.ballista) score += 7;
       // Tier-2 foes are priority targets before their mastery tells.
       if (foe.promoted) score += 2;
+      // Elevation is already priced into fc.expected, but the AI also
+      // values the ground itself: downhill strikes and terrace holds
+      // beat flat trades, and attacking from emberglass costs 5 HP
+      // when the sheet shatters — worth it only for a kill.
+      score += (fc.elevDiff || 0) * 3;
+      if (fc.emberglass && fc.emberglass.attackerShatters) score -= fc.lethal ? 2 : 9;
+      if (fc.emberglass && fc.emberglass.defenderShatters) score += 4;
       score -= entry.cost * 0.12;
       if (!best || score > best.score) {
         best = { type: 'attack', x: end.x, y: end.y, path: entry.path, targetId: foe.id, score };
@@ -106,6 +128,13 @@ export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
     const terrain = terrainAt(map, end.x, end.y);
     let score = -nearest * 3 + terrain.def + terrain.avo / 15;
     if (terrain.heal < 0) score -= 16;
+    // Advance onto the terraces when closing: high ground next turn
+    // beats flat ground now, and never loiter on emberglass.
+    if (!isFlierCls(unit.cls)) {
+      score += elevationAt(map, end.x, end.y) * 3;
+      const glass = emberglassAt(map, end.x, end.y);
+      if (glass) score -= glass.cracked ? 18 : 9;
+    }
     if (danger.has(key(end.x, end.y))) score -= 6;
     // On a defend map the squad races for the golden point itself;
     // on a seize map the attacking side does the same (castle siege).
@@ -150,6 +179,12 @@ function planRetreat(map, units, unit, reach, foes) {
     const nearest = Math.min(...foes.map((f) => manhattan(end, f)));
     let score = nearest * 2 + terrain.heal * 4 + terrain.def * 2 + terrain.avo / 10;
     if (terrain.heal > 0) score += 8;
+    // A hurt unit retreats uphill and never onto glass that would
+    // shatter under it.
+    if (!isFlierCls(unit.cls)) {
+      score += elevationAt(map, end.x, end.y) * 2;
+      if (emberglassAt(map, end.x, end.y)) score -= 14;
+    }
     if (!best || score > best.score) best = { type: 'retreat', x: end.x, y: end.y, path: entry.path, score };
   }
   return best;
@@ -216,4 +251,116 @@ export function isLegalPlan(map, units, unit, plan) {
 
 export function moveRangeOf(unit) {
   return classOf(unit).move;
+}
+
+// ---- Intent telegraphs -------------------------------------------------
+// Every living enemy's next-phase plan, computed by the very planner
+// that will execute it. Enemies are planned in turn order (speed, then
+// name — the order the enemy phase uses) over a cloned board: each
+// plan's movement is applied and its forecast damage subtracted before
+// the next enemy plans, and the focus target chains to the last unit
+// struck, mirroring pickFocusTarget in the real phase. The result is
+// deterministic for a given board: same board, same arrows, every run.
+// Ambush flags are preserved (planning must not spring the trap), and
+// the live battle is never mutated.
+export function enemyIntents(map, units, opts = {}) {
+  const clones = units.map((u) => ({ ...u }));
+  const byId = new Map(clones.map((u) => [u.id, u]));
+  const order = clones
+    .filter((u) => u.alive && u.side === 'enemy')
+    .sort((a, b) => (b.spd - a.spd) || a.name.localeCompare(b.name));
+  let focusId = opts.focusId || pickFocusTarget(clones, null);
+  const intents = [];
+  for (const unit of order) {
+    if (!unit.alive) continue;
+    const ambushBefore = unit.ambush;
+    const plan = planEnemyTurn(map, clones, unit, focusId, opts);
+    unit.ambush = ambushBefore;
+    const intent = {
+      unitId: unit.id,
+      unitName: unit.name,
+      cls: unit.cls,
+      type: plan.type,
+      from: { x: unit.x, y: unit.y },
+      to: plan.x !== undefined ? { x: plan.x, y: plan.y } : { x: unit.x, y: unit.y },
+      path: plan.path ? plan.path.map((p) => ({ x: p.x, y: p.y })) : [{ x: unit.x, y: unit.y }],
+      targetId: plan.targetId || null,
+      targetTile: null,
+      targetName: null,
+      forecast: null,
+      healAmount: 0,
+      breakTile: plan.type === 'break' ? { x: plan.breakX, y: plan.breakY } : null,
+      score: plan.score || 0,
+    };
+    if (plan.type === 'attack') {
+      const target = byId.get(plan.targetId);
+      if (target) {
+        const fc = forecast(map, unit, target, plan.x, plan.y, clones, opts.bonds || null);
+        intent.targetTile = { x: target.x, y: target.y };
+        intent.targetName = target.name;
+        intent.forecast = {
+          dmg: fc.atk.dmg, strikes: fc.atkStrikes, hit: fc.atk.hit, crit: fc.atk.crit,
+          lethal: fc.lethal, expected: fc.expected, elevNote: fc.elevNote,
+          counterLethal: fc.counterLethal,
+        };
+        // Apply the strike deterministically (forecast damage, no RNG)
+        // so later enemies plan against the board this strike creates:
+        // a slain hero draws no further arrows.
+        target.hp = Math.max(0, target.hp - fc.atk.dmg * fc.atkStrikes);
+        if (target.hp <= 0) target.alive = false;
+        else focusId = target.id;
+        if (fc.counter && unit.alive) {
+          unit.hp = Math.max(0, unit.hp - fc.counter.dmg * fc.counterStrikes);
+          if (unit.hp <= 0) unit.alive = false;
+        }
+      }
+    } else if (plan.type === 'heal') {
+      const target = byId.get(plan.targetId);
+      if (target) {
+        intent.targetTile = { x: target.x, y: target.y };
+        intent.targetName = target.name;
+        intent.healAmount = Math.min(healAmount(unit), target.maxHp - target.hp);
+        target.hp += intent.healAmount;
+      }
+    } else if (plan.type === 'break') {
+      intent.targetTile = { x: plan.breakX, y: plan.breakY };
+    }
+    // Apply movement so the next enemy's reachable tiles respect the
+    // tile this enemy will actually occupy.
+    if (plan.x !== undefined && unit.alive) { unit.x = plan.x; unit.y = plan.y; }
+    intents.push(intent);
+  }
+  return intents;
+}
+
+// The intent threat-zone: every tile an enemy will be able to strike
+// from where its intent leaves it, plus the exact tiles its arrows
+// target. This is narrower and more honest than the raw danger map —
+// it shows next turn's real reach, not every hypothetical one.
+export function intentThreatTiles(map, units, intents) {
+  const struck = new Set();
+  const threatened = new Set();
+  const byId = new Map(units.map((u) => [u.id, u]));
+  for (const intent of intents) {
+    const unit = byId.get(intent.unitId);
+    if (!unit || !unit.alive) continue;
+    for (const t of attackTilesFrom(unit, intent.to.x, intent.to.y, map)) threatened.add(key(t.x, t.y));
+    if (intent.type === 'attack' && intent.targetTile) struck.add(key(intent.targetTile.x, intent.targetTile.y));
+  }
+  return { struck, threatened };
+}
+
+// One line of intent in words, for unit cards, forecast warnings and
+// the turn-order panel: "strike Rowan · 9 dmg · 82% hit".
+export function intentLabel(intent) {
+  if (!intent) return '';
+  if (intent.type === 'attack' && intent.forecast) {
+    const f = intent.forecast;
+    return `strike ${intent.targetName} · ${f.dmg}${f.strikes > 1 ? ` ×${f.strikes}` : ''} dmg · ${f.hit}% hit${f.lethal ? ' · LETHAL' : ''}${f.elevNote ? ` · ${f.elevNote}` : ''}`;
+  }
+  if (intent.type === 'heal') return `heal ${intent.targetName} +${intent.healAmount}`;
+  if (intent.type === 'break') return 'batter the structure';
+  if (intent.type === 'retreat') return 'retreat to heal';
+  if (intent.type === 'move') return 'advance';
+  return 'hold position';
 }

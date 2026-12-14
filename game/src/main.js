@@ -1,11 +1,14 @@
 // Ember Banner bootstrap: builds the view, runs the render loop, animates
 // movement along real paths, resolves combat and siege battering through
-// rules.js, records replay events for the victory scrubber, sequences the
-// enemy phase one AI plan at a time (ambushes, bridge-cutting and all),
-// and routes buttons including promotion badges and New Game+.
+// rules.js (emberglass shattering included), records replay events for
+// the victory scrubber, sequences the enemy phase one AI plan at a time
+// (ambushes, bridge-cutting and all — the same plans the red intent
+// arrows telegraphed during the player phase), and routes buttons
+// including promotion badges and New Game+.
 // Screenshot mode (?shot=cover|enemy|roster|victory) stages a frozen
-// real frame: the siege cover with a promotion moment, the night ambush,
-// the deploy screen with PROMOTE badges, and the replay victory screen.
+// real frame: the Ashen Terraces cover with intent arrows, high-ground
+// forecast and shattered emberglass, the night ambush, the deploy
+// screen with PROMOTE badges, and the replay victory screen.
 
 import { draw, VIEW_W, VIEW_H } from './render.js';
 import { attachInput, deselect, undoMove, selectedUnit } from './input.js';
@@ -49,6 +52,7 @@ if (shot) {
   view.screen = staged.screen;
   view.flash = staged.flash || null;
   view.showThreat = Boolean(staged.showThreat);
+  view.showIntents = staged.showIntents !== false;
   view.deployMapIndex = staged.deployMapIndex || 0;
   view.replayIndex = staged.replayIndex !== undefined ? staged.replayIndex : null;
   view.levelUpBanner = staged.levelUpBanner || null;
@@ -98,6 +102,19 @@ function applyCombatEvents(battle, attacker, defender, events) {
       recordReplayEvent(battle, 'Malachar enrages at half health!');
       announce('Malachar enraged!');
       sfx.crit();
+    } else if (ev.type === 'emberglass') {
+      if (ev.shattered) {
+        addFloat(battle, ev.x, ev.y, `EMBERGLASS SHATTERS -${ev.dmg}`, '#ff9d45');
+        const to = ev.to ? unitById(battle, ev.to) : null;
+        pushLog(battle, `Emberglass shatters${to ? ` under ${to.name} (-${ev.dmg} HP)` : ''} — the sheet becomes rubble!`);
+        recordReplayEvent(battle, `Emberglass shatters${to ? ` under ${to.name}` : ''}.`);
+        battle.stats.shatters = (battle.stats.shatters || 0) + 1;
+        if (to && to.side === 'player') battle.stats.damageTaken += ev.dmg;
+        sfx.crit();
+      } else if (ev.cracked) {
+        addFloat(battle, ev.x, ev.y, 'EMBERGLASS CRACKS!', '#ffd94d');
+        pushLog(battle, 'Emberglass cracks — the next hit or turn standing on it shatters the sheet.');
+      }
     } else if (ev.type === 'death') {
       const to = unitById(battle, ev.to);
       sfx.death();
@@ -146,7 +163,7 @@ function finishUnitTurn(battle, unit) {
   unit.acted = true;
   deselect(battle);
   battle.undo = null;
-  const result = afterAction(battle);
+  const result = afterAction(battle, unit);
   if (result) {
     view.screen = 'summary';
     if (result === 'victory') sfx.victory(); else sfx.defeat();
@@ -440,7 +457,7 @@ function runEnemyStep() {
       pushLog(battle, 'Something stirs in the dark…');
     }
     unit.acted = true;
-    const result = afterAction(battle);
+    const result = afterAction(battle, unit);
     if (result) {
       view.enemyQueue = [];
       view.screen = 'summary';

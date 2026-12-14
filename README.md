@@ -7,18 +7,21 @@
 **Ember Banner** — an original turn-based tactics campaign in the
 browser: canvas-rendered, fully offline, no network calls. Eight
 heroes carry their levels, wounds, bonds and tier-2 promotions
-across a 7-map campaign — rout, seize, a fog-bound boss stand, a
+across an 8-map campaign — rout, seize, a fog-bound boss stand, a
 rainy escape across Ember Ford, a storm-lashed stand against an
-enraging warlord, a night ambush in fog-of-war, and a castle siege
-with ballistae and breakable walls — plus a seeded procedural
-skirmish and New Game+, against an AI that focus-fires, retreats
-to forts, dives with its fliers, springs ambushes from the dark,
-batters walls down, and heals its own wounded. Every victory
-replays turn by turn from the summary screen.
+enraging warlord, a night ambush in fog-of-war, a castle siege
+with ballistae and breakable walls, and the Ashen Terraces, a
+stepped climb over shattering emberglass — plus a seeded
+procedural skirmish and New Game+, against an AI that focus-fires,
+retreats to forts, dives with its fliers, springs ambushes from
+the dark, batters walls down, climbs for high ground, and heals
+its own wounded. Every foe telegraphs its next-phase plan with a
+red intent arrow, and every victory replays turn by turn from the
+summary screen.
 
 ## The battlefield
 
-- **7 handcrafted 14×11 maps + procedural skirmish** — 14 terrain
+- **8 handcrafted 14×11 maps + procedural skirmish** — 15 terrain
   types: forest cover cuts enemy hit rates, forts heal, lava
   burns, rivers block movement except at bridges (fliers cross
   everything but castle walls), escape gates end the ford run,
@@ -28,6 +31,17 @@ replays turn by turn from the summary screen.
   escape. Map 6 is a night ambush under fog-of-war — sight 3
   tiles, tier-2 heroes see 4, unseen foes cannot be targeted, and
   ambushers wait in the dark until you blunder within 4 tiles.
+- **Elevation and emberglass** — tiles carry height 0–2 (hills,
+  peaks, and the explicit terrace grids of the peak, throne,
+  siege and Ashen Terraces maps), drawn with cliff shading and ▲
+  pips. Striking downhill gains **+10 hit / +2 damage per level**
+  ("High ground" in the forecast), uphill shots lose the same,
+  fliers ignore height, climbing costs +1 move, and two-level
+  cliffs block ground units. Emberglass sheets crack when a
+  defender is struck on them or a unit ends its turn standing on
+  them, and shatter for 5 damage into rubble — attacking from
+  emberglass shatters it under you. All of it is named in the
+  forecast before you commit.
 - **9 classes + 9 tier-2 promotions + a boss** — blade, spear,
   archer, mage, healer, cavalry, armor, pegasus knight, dark
   mage — with a weapon triangle, effectiveness bonuses (bows
@@ -47,21 +61,30 @@ replays turn by turn from the summary screen.
   deepening to rank A as they fight side by side. Rain streaks,
   fog bands, lightning and a moonlit starfield render over the
   board; unseen ground falls dark.
-- **Honest forecasts** — every attack previews hit %, damage,
-  crit %, counterattack, doubling, lethal outcomes, weather,
-  bond, tier-2 skill, ballista (+5 dmg, -5 hit) and fog-of-war
-  modifiers before you commit, with miss explanations after the
-  fact ("MISS · the dark"). Siege structures get their own
-  battering forecast (magic +4, axes +2 vs stone). Blue move
-  ranges, red attack ranges, path preview, and a T-key threat
-  overlay show exactly what the enemy can reach.
+- **Honest forecasts and enemy intents** — every attack previews
+  hit %, damage, crit %, counterattack, doubling, lethal outcomes,
+  weather, bond, tier-2 skill, ballista (+5 dmg, -5 hit),
+  elevation, emberglass and fog-of-war modifiers before you
+  commit, with miss explanations after the fact ("MISS · the
+  uphill shot"). Siege structures get their own battering forecast
+  (magic +4, axes +2 vs stone). Above the board, **red intent
+  arrows telegraph every foe's next-phase plan** — planned route,
+  target, and the strike's real damage/hit from the same AI
+  planner that will execute it, recomputed live as the board
+  changes (I toggles). The T-key intent threat-zone shades every
+  tile those arrows can reach, deep red on the exact targets, and
+  the forecast card warns you which foes will strike your attacker
+  next phase.
 - **An AI that plans** — scored (tile, target) plans with focus
   fire, danger-aware advance, retreat-to-fort at low HP, dive and
   drain skill use, ballista crewing, wall-battering and
-  bridge-cutting, seize-point races, and a healer that keeps its
-  front line standing. At half health Malachar enrages (+3 ATK,
-  +2 SPD, +10 crit) and never retreats. AI-vs-AI simulations
-  always terminate, night and siege maps included.
+  bridge-cutting, seize-point races, terrace climbing for high
+  ground, emberglass avoidance, and a healer that keeps its front
+  line standing. At half health Malachar enrages (+3 ATK, +2 SPD,
+  +10 crit) and never retreats. The intent arrows are this
+  planner's own output, simulated in turn order with focus fire
+  chained — the telegraph is the plan. AI-vs-AI simulations always
+  terminate, night, siege and terraces maps included.
 - **Campaign carry-over, replay and New Game+** — deploy 6 of 8
   heroes before every map; XP, levels, bonds and promotions
   persist; Normal/Hard difficulty and a permadeath toggle;
@@ -76,7 +99,8 @@ replays turn by turn from the summary screen.
 
 Mouse or full keyboard: cursor keys move, Tab cycles units, Enter
 confirms, Esc undoes a move before acting, Q fires a skill, E ends
-the phase, T toggles threat range, P saves. Click a cracked wall
+the phase, I toggles enemy intent arrows, T toggles the intent
+threat-zone, P saves. Click a cracked wall
 or bridge to batter it. On the deploy screen, click cards or
 press 1–8 to pick your squad and click a gold ★ PROMOTE badge
 (or press R) to promote a Lv5 hero; D toggles Hard on the title
@@ -88,7 +112,7 @@ promotion banners round out the feedback.
 
 ```sh
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts   # build the dossier
-node --test tests/rules.test.mjs                      # 37 rules tests
+node --test tests/rules.test.mjs                      # 43 rules tests
 python3 -m http.server -d game 8000                   # then open /index.html
 ```
 
@@ -97,16 +121,20 @@ images, ≤262,144 bytes each, long side ≤1280, short side ≥480 —
 then copies `game/` and `screenshots/` and writes `dossier.json`
 (byte-identical across runs). All randomness is a seeded
 mulberry32, so tests, screenshots, and skirmish maps reproduce
-exactly. The 37-test suite covers Dijkstra movement budgets and
-river blocking, flight, weapon-triangle and forest-cover math,
-weather and bond modifiers in the forecast, Gale Dive and Hex
-Drain, the boss's phase-2 enrage, AI legality across 7 maps × 5
-seeds, focus-fire and retreat behaviour, all six objectives,
-deployment and Hard difficulty, reinforcements, run grading,
-AI-vs-AI termination, XP level-ups, tier-2 promotion and skill
-forecasts, Radiance and Soul Rend, night fog-of-war and ambush
-behaviour, siege destruction and ballista math, replay history,
-and New Game+ carry-over.
+exactly. The 43-test suite covers Dijkstra movement budgets,
+terrace climbing and river blocking, flight, weapon-triangle and
+forest-cover math, weather and bond modifiers in the forecast,
+elevation bonuses and uphill penalties (fliers exempt), emberglass
+cracking and shattering in combat and underfoot, enemy intent
+determinism, legality and forecast honesty, AI high-ground and
+emberglass avoidance, Gale Dive and Hex Drain, the boss's phase-2
+enrage, AI legality across 8 maps × 5 seeds, focus-fire and
+retreat behaviour, all six objectives, deployment and Hard
+difficulty, reinforcements, run grading, AI-vs-AI termination, XP
+level-ups, tier-2 promotion and skill forecasts, Radiance and
+Soul Rend, night fog-of-war and ambush behaviour, siege
+destruction and ballista math, replay history, and New Game+
+carry-over.
 
 ---
 
