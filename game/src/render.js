@@ -1,20 +1,23 @@
 // Canvas rendering for Ember Banner: the board with terrain art (castle
 // walls that crack as they take damage, ballistae, rubble, terraced
 // elevation with cliff shading and height pips, emberglass sheets that
-// crack and shatter), range overlays that never hide the tiles beneath,
-// red enemy intent arrows telegraphing every foe's next-phase plan
-// (computed live by the AI planner itself) with a toggleable intent
-// threat-zone, night fog-of-war that hides unseen foes, procedurally
-// drawn unit silhouettes per class with gold tier-2 trim, the
-// turn-order panel, the damage forecast card (tier-2 skills, ballista
-// fire, elevation, emberglass and incoming intents all named), battle
-// log, and the title / deploy-with-promotion / help /
-// victory-with-replay screens. One 1280x800 canvas, everything drawn
-// from state each frame.
+// crack and shatter, brass ember vents), range overlays that never
+// hide the tiles beneath, red enemy intent arrows telegraphing every
+// foe's next-phase plan (computed live by the AI planner itself) with
+// a toggleable intent threat-zone, the Ember Tide drawn as it lives —
+// flooded ground in molten waves, next turn's flood pulsing with
+// rising arrows, open vents steaming over drained channels, and the
+// warlord's Cinder Slam zone dashed in red — night fog-of-war that
+// hides unseen foes, procedurally drawn unit silhouettes per class
+// with gold tier-2 trim, the turn-order panel, the damage forecast
+// card (tier-2 skills, ballista fire, elevation, emberglass, tide,
+// slam and incoming intents all named), battle log, and the title /
+// deploy-with-promotion / help / victory-with-replay screens. One
+// 1280x800 canvas, everything drawn from state each frame.
 
-import { MAP_W, MAP_H, TERRAIN, WEATHER, MAPS, terrainChar, breakableAt, elevationAt, emberglassAt } from './maps.js';
+import { MAP_W, MAP_H, TERRAIN, WEATHER, MAPS, terrainChar, breakableAt, elevationAt, emberglassAt, ventAt, floodedAt } from './maps.js';
 import { classOf, weaponOf, CLASSES, bondPartner, bondKey, bondRank, roleOf, canPromote, describePromotion, isTier2 } from './classes.js';
-import { reachableTiles, attackTilesFrom, forecast, forecastBreakable, turnOrder, key, unitAt, dangerTilesForSide, visibleTiles } from './rules.js';
+import { reachableTiles, attackTilesFrom, forecast, forecastBreakable, turnOrder, key, unitAt, dangerTilesForSide, visibleTiles, tidePreview } from './rules.js';
 import { enemyIntents, intentThreatTiles, intentLabel } from './ai.js';
 import { unitById, runSummary, deployedRoster, replayFrame, visibleEnemyIds } from './state.js';
 
@@ -45,6 +48,8 @@ export function getIntents(battle) {
     battle.turn, battle.phase, battle.focusId || '',
     battle.map.rows.join('/'),
     (battle.map.emberglass || []).map((g) => `${g.cracked ? 1 : 0}${g.shattered ? 1 : 0}`).join(''),
+    battle.map.tideState ? battle.map.tideState.vents.map((v) => (v.open ? '1' : '0')).join('') + battle.map.tideState.flooded.length : '',
+    battle.slam ? `${battle.slam.x},${battle.slam.y}` : '',
     battle.units.map((u) => `${u.id}:${u.x},${u.y},${u.hp},${u.alive ? 1 : 0},${u.acted ? 1 : 0},${u.skillArmed ? 1 : 0},${u.ambush ? 1 : 0}`).join(';'),
   ].join('|');
   if (sig !== intentCache.sig) {
@@ -328,6 +333,28 @@ function drawTerrainTile(ctx, ch, px, py, x, y, time, map = null) {
     ctx.textAlign = 'center';
     ctx.fillText('EMBERGLASS', cx, py + s - 4);
     ctx.textAlign = 'left';
+  } else if (ch === 'V') {
+    // Ember vent: a brass sluice-wheel in a stone collar. Open vents
+    // steam teal and glow (drawVents adds the live state); the wheel
+    // itself is the invitation — end a turn here to work it.
+    ctx.fillStyle = '#6f675a';
+    ctx.fillRect(px + 5, py + 5, s - 10, s - 10);
+    ctx.strokeStyle = '#e8c877';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(cx, cy - 3, 13, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 3;
+    for (const a of [0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2]) {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 3);
+      ctx.lineTo(cx + Math.cos(a + time * 0.4) * 13, cy - 3 + Math.sin(a + time * 0.4) * 13);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#e8c877';
+    ctx.beginPath(); ctx.arc(cx, cy - 3, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('VENT', cx, py + s - 4);
+    ctx.textAlign = 'left';
   }
   ctx.restore();
 }
@@ -384,6 +411,169 @@ function drawBreakables(ctx, battle) {
     ctx.textAlign = 'left';
     ctx.restore();
   }
+}
+
+// The Ember Tide drawn as it lives: flooded tiles carry molten waves
+// and a TIDE label, the tiles that flood next turn pulse orange with
+// rising arrows (exactly rules.tidePreview — the forecast agrees),
+// and the vents show their live state: open vents steam teal over a
+// drained channel, shut vents sit dark and barred. A HUD strip above
+// the board names the flood, the preview count and both vents.
+function drawTide(ctx, battle, time) {
+  const tide = battle.map.tideState;
+  if (!tide) return;
+  const s = BOARD.tile;
+  ctx.save();
+  for (const f of tide.flooded) {
+    const px = BOARD.x + f.x * s;
+    const py = BOARD.y + f.y * s;
+    const wave = Math.sin(time * 3 + f.x * 1.7 + f.y) * 2.5;
+    ctx.strokeStyle = 'rgba(255,214,120,0.85)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(px + 6, py + 18 + wave);
+    ctx.quadraticCurveTo(px + s / 2, py + 10 + wave, px + s - 6, py + 18 + wave);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(px + 10, py + 34 - wave);
+    ctx.quadraticCurveTo(px + s / 2, py + 27 - wave, px + s - 10, py + 34 - wave);
+    ctx.stroke();
+    ctx.fillStyle = '#ffe9a8';
+    ctx.font = 'bold 9px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('EMBER TIDE', px + s / 2, py + s - 4);
+  }
+  const preview = tidePreview(battle.map);
+  const pulse = 0.32 + Math.sin(time * 4) * 0.14;
+  for (const t of preview) {
+    const px = BOARD.x + t.x * s;
+    const py = BOARD.y + t.y * s;
+    ctx.fillStyle = `rgba(255,110,40,${pulse})`;
+    ctx.fillRect(px + 2, py + 2, s - 4, s - 4);
+    ctx.strokeStyle = 'rgba(255,160,60,0.95)';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(px + 3, py + 3, s - 6, s - 6);
+    ctx.setLineDash([]);
+    // Rising arrows: the flood comes from the south.
+    ctx.strokeStyle = '#ffd94d';
+    ctx.lineWidth = 3;
+    const bob = Math.sin(time * 4 + t.x) * 2;
+    ctx.beginPath();
+    ctx.moveTo(px + s / 2, py + s - 10 + bob);
+    ctx.lineTo(px + s / 2, py + 14 + bob);
+    ctx.stroke();
+    ctx.fillStyle = '#ffd94d';
+    ctx.beginPath();
+    ctx.moveTo(px + s / 2, py + 7 + bob);
+    ctx.lineTo(px + s / 2 - 6, py + 16 + bob);
+    ctx.lineTo(px + s / 2 + 6, py + 16 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.font = 'bold 9px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('FLOODS NEXT TURN', px + s / 2, py + s - 4);
+  }
+  ctx.restore();
+}
+
+function drawVents(ctx, battle, time) {
+  const tide = battle.map.tideState;
+  if (!tide) return;
+  const s = BOARD.tile;
+  ctx.save();
+  for (const v of tide.vents) {
+    const px = BOARD.x + v.x * s;
+    const py = BOARD.y + v.y * s;
+    ctx.textAlign = 'center';
+    if (v.open) {
+      ctx.strokeStyle = 'rgba(126,231,210,0.95)';
+      ctx.lineWidth = 2.5;
+      const pulse = 3 + Math.sin(time * 3) * 1.5;
+      ctx.strokeRect(px + 3 + pulse / 2, py + 3 + pulse / 2, s - 6 - pulse, s - 6 - pulse);
+      ctx.strokeStyle = 'rgba(190,255,240,0.8)';
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 3; i += 1) {
+        const sx = px + 16 + i * 11;
+        const rise = ((time * 14 + i * 7) % 16);
+        ctx.beginPath();
+        ctx.moveTo(sx, py + 20 - rise * 0.4);
+        ctx.quadraticCurveTo(sx + 3, py + 12 - rise * 0.4, sx, py + 5 - rise * 0.3);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#7ee7d2';
+      ctx.font = 'bold 10px system-ui, sans-serif';
+      ctx.fillText('VENT OPEN', px + s / 2, py + 12);
+    } else {
+      ctx.strokeStyle = 'rgba(255,123,114,0.75)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(px + 3, py + 3, s - 6, s - 6);
+      ctx.fillStyle = '#ffb3ab';
+      ctx.font = 'bold 10px system-ui, sans-serif';
+      ctx.fillText('VENT SHUT', px + s / 2, py + 12);
+    }
+  }
+  ctx.restore();
+}
+
+// The Cinder Slam telegraph: a dashed red 3×3 with corner brackets and
+// a banner chip naming the price, drawn all player phase so spreading
+// out is always an informed choice.
+function drawSlam(ctx, battle, time) {
+  const slam = battle.slam;
+  if (!slam || battle.phase !== 'player' || battle.result) return;
+  const s = BOARD.tile;
+  ctx.save();
+  const pulse = 0.20 + Math.sin(time * 5) * 0.08;
+  ctx.fillStyle = `rgba(220,40,30,${pulse})`;
+  for (const t of slam.tiles) ctx.fillRect(BOARD.x + t.x * s + 2, BOARD.y + t.y * s + 2, s - 4, s - 4);
+  const x0 = BOARD.x + (slam.x - 1) * s;
+  const y0 = BOARD.y + (slam.y - 1) * s;
+  const w = s * 3;
+  ctx.strokeStyle = '#ff5a3c';
+  ctx.lineWidth = 3.5;
+  ctx.setLineDash([10, 6]);
+  ctx.strokeRect(Math.max(BOARD.x, x0) + 2, Math.max(BOARD.y, y0) + 2, Math.min(w, MAP_W * s - (Math.max(BOARD.x, x0) - BOARD.x)) - 4, Math.min(w, MAP_H * s - (Math.max(BOARD.y, y0) - BOARD.y)) - 4);
+  ctx.setLineDash([]);
+  const label = 'CINDER SLAM -8 HP';
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  const tw = ctx.measureText(label).width + 16;
+  // Right-aligned over the zone's top edge, clear of the units
+  // standing in its top row.
+  const bx = Math.max(BOARD.x + 4, Math.min(BOARD.x + MAP_W * s - tw - 4, BOARD.x + (slam.x + 2) * s - tw - 2));
+  const by = Math.max(BOARD.y + 4, y0 - 30);
+  ctx.fillStyle = '#c0392b';
+  rr(ctx, bx, by, tw, 24, 7);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, bx + tw / 2, by + 17);
+  ctx.textAlign = 'left';
+  ctx.restore();
+}
+
+// The tide HUD strip above the board: what the flood is doing, how
+// much ground it takes next turn, and the state of both vents.
+function drawTideHud(ctx, battle) {
+  const tide = battle.map.tideState;
+  if (!tide) return;
+  const preview = tidePreview(battle.map);
+  const ventText = tide.vents.map((v) => `${v.name.replace(' Vent', '')} ${v.open ? 'OPEN' : 'shut'}`).join(' · ');
+  const slamText = battle.slam && battle.phase === 'player' ? ' · ⚠ CINDER SLAM' : '';
+  const label = `EMBER TIDE · ${tide.flooded.length} flooded · ${preview.length} flood next turn (-6 + swept) · vents: ${ventText}${slamText}`;
+  ctx.save();
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  const tw = ctx.measureText(label).width + 20;
+  ctx.fillStyle = 'rgba(60,24,8,0.92)';
+  rr(ctx, BOARD.x + 8, BOARD.y - 46, Math.min(tw, MAP_W * BOARD.tile - 16), 24, 7);
+  ctx.fill();
+  ctx.strokeStyle = '#ff9d45';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = '#ffd9a8';
+  ctx.textAlign = 'left';
+  ctx.fillText(fitLine(ctx, label, MAP_W * BOARD.tile - 36), BOARD.x + 18, BOARD.y - 29);
+  ctx.restore();
 }
 
 // One silhouette per class, drawn with paths and bold outlines so units
@@ -813,6 +1003,7 @@ function drawBoard(ctx, view, time) {
   }
   if (!replay) drawBreakables(ctx, battle);
   drawEmberglass(ctx, battle, replay ? replay.frame.emberglass : battle.map.emberglass);
+  if (!replay) { drawTide(ctx, battle, time); drawVents(ctx, battle, time); drawTideHud(ctx, battle); }
   if (replay) {
     ctx.fillStyle = 'rgba(14,17,24,0.88)';
     rr(ctx, BOARD.x + MAP_W * BOARD.tile - 368, BOARD.y + 8, 360, 30, 7);
@@ -848,7 +1039,7 @@ function drawBoard(ctx, view, time) {
       ctx.fillStyle = '#ffb3ab';
       ctx.font = 'bold 13px system-ui, sans-serif';
       ctx.textAlign = 'left';
-      ctx.fillText('INTENT THREAT-ZONE (T) · deep red = arrow targets', BOARD.x + 8, BOARD.y - 14);
+      ctx.fillText('INTENT THREAT-ZONE (T) · deep red = arrow targets', BOARD.x + 8, BOARD.y - 6);
     } else {
       ctx.fillStyle = 'rgba(229,83,75,0.28)';
       for (const k of dangerTilesForSide(battle.map, battle.units, 'enemy')) {
@@ -858,7 +1049,7 @@ function drawBoard(ctx, view, time) {
       ctx.fillStyle = '#ffb3ab';
       ctx.font = 'bold 13px system-ui, sans-serif';
       ctx.textAlign = 'left';
-      ctx.fillText('ENEMY THREAT (T)', BOARD.x + 8, BOARD.y - 14);
+      ctx.fillText('ENEMY THREAT (T)', BOARD.x + 8, BOARD.y - 6);
     }
   }
   const selected = battle.selectedId ? unitById(battle, battle.selectedId) : null;
@@ -916,6 +1107,9 @@ function drawBoard(ctx, view, time) {
     drawUnit(ctx, unit, time, selected && unit.id === selected.id && !replay, battle);
   }
   if (!replay) drawIntents(ctx, view, time);
+  // The slam zone and its chip draw last, over the sprites standing
+  // in it — the telegraph must never hide behind the units it warns.
+  if (!replay) drawSlam(ctx, battle, time);
   if (battle.map.fogOfWar && !replay) {
     // Darkness beyond sight: dim every unseen tile, keep seen ground lit.
     const vis = visibleTiles(battle.map, battle.units, 'player');
@@ -1024,7 +1218,27 @@ function drawUnitCard(ctx, battle) {
     ctx.fillText(elev > 0 ? `Elevation ${elev} — high ground: strikes downhill +${10 * elev} hit/+${2 * elev} dmg vs the plain below.` : 'Elevation 0 — flat ground. Hills and terraces grant high ground.', x + 12, 362);
     ctx.fillStyle = COLORS.dim;
     ctx.fillText(glass ? `Emberglass${glass.cracked ? ' CRACKED' : ''}: attacking from it shatters it (-5 HP, → rubble).` : 'Select a blue unit to move. Tab cycles units.', x + 12, 384);
-    ctx.fillText('Blue = move range · Red = attack range · red arrows = enemy intents (I).', x + 12, 406);
+    const vent = ventAt(battle.map, battle.cursor.x, battle.cursor.y);
+    const floodsHere = tidePreview(battle.map).some((t) => t.x === battle.cursor.x && t.y === battle.cursor.y);
+    const floodedHere = floodedAt(battle.map, battle.cursor.x, battle.cursor.y);
+    if (vent) {
+      ctx.fillStyle = vent.open ? '#7ee7d2' : '#ffb3ab';
+      ctx.font = 'bold 12px system-ui, sans-serif';
+      ctx.fillText(fitLine(ctx, `${vent.name} ${vent.open ? 'OPEN — tide barred from this channel, ground drained' : 'SHUT — end a turn here to open it and drain the channel'}`, PANEL.w - 24), x + 12, 406);
+      ctx.font = '14px system-ui, sans-serif';
+    } else if (floodsHere) {
+      ctx.fillStyle = '#ff9d45';
+      ctx.font = 'bold 12px system-ui, sans-serif';
+      ctx.fillText('⚠ Ember Tide floods this tile next turn: -6 HP and swept. Climb (▲) or open a vent!', x + 12, 406);
+      ctx.font = '14px system-ui, sans-serif';
+    } else if (floodedHere) {
+      ctx.fillStyle = '#ff9d45';
+      ctx.font = 'bold 12px system-ui, sans-serif';
+      ctx.fillText(`Flooded by the Ember Tide (was ${TERRAIN[floodedHere.orig].name}) — burns 3. An open vent drains it.`, x + 12, 406);
+      ctx.font = '14px system-ui, sans-serif';
+    } else {
+      ctx.fillText('Blue = move range · Red = attack range · red arrows = enemy intents (I).', x + 12, 406);
+    }
     return;
   }
   const cls = classOf(unit);
@@ -1058,7 +1272,9 @@ function drawUnitCard(ctx, battle) {
   const glassHere = emberglassAt(battle.map, unit.x, unit.y);
   ctx.font = 'bold 11px system-ui, sans-serif';
   ctx.fillStyle = elevHere > 0 ? COLORS.gold : COLORS.dim;
-  ctx.fillText(`▲ Elevation ${elevHere}${glassHere ? ` · on emberglass${glassHere.cracked ? ' CRACKED' : ''}` : ''}`, x + 12, 452);
+  const unitFloods = tidePreview(battle.map).some((t) => t.x === unit.x && t.y === unit.y);
+  const unitSlam = battle.slam && battle.slam.tiles.some((t) => t.x === unit.x && t.y === unit.y);
+  ctx.fillText(`▲ Elevation ${elevHere}${glassHere ? ` · on emberglass${glassHere.cracked ? ' CRACKED' : ''}` : ''}${unitFloods ? ' · ⚠ TIDE NEXT TURN' : ''}${unitSlam ? ' · ⚠ SLAM ZONE' : ''}`, x + 12, 452);
   if (unit.side === 'enemy') {
     const intent = intentForUnit(battle, unit.id);
     if (intent) {
@@ -1132,7 +1348,11 @@ function drawForecast(ctx, battle) {
     ctx.fillText('Enter) to preview damage before striking.', x + 12, 518);
     ctx.fillText('Triangle: sword ▸ axe ▸ lance ▸ sword.', x + 12, 539);
     ctx.fillText('Forest +20 avoid · Fort heals 4 · Lava burns 3.', x + 12, 557);
-    ctx.fillText('High ground ▲: +10 hit/+2 dmg per level. Glass shatters.', x + 12, 575);
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(fitLine(ctx, battle.map.tideState
+      ? 'Ember Tide: pulsing tiles flood next turn (-6 + swept). ▲ safe. End turn on a vent to work it.'
+      : 'High ground ▲: +10 hit/+2 dmg per level. Glass shatters.', PANEL.w - 24), x + 12, 575);
+    ctx.font = '14px system-ui, sans-serif';
     const foesLeft = battle.units.filter((u) => u.alive && u.side === 'enemy').length;
     const escapeNote = battle.map.objective === 'escape' ? ` · escaped ${battle.escapedCount}/${battle.map.escapeNeeded || 3}` : '';
     const reinfNote = battle.reinforcementsPending && battle.reinforcementsPending.length ? ` · reinforcements turn ${battle.reinforcementsPending[0].turn}` : '';
@@ -1201,6 +1421,7 @@ function drawForecast(ctx, battle) {
   // Emberglass and incoming intents get their own warning line: the
   // ground and the arrows are part of this decision, not a surprise.
   const warningLines = [];
+  if (fc.tideNote) warningLines.push(fc.tideNote);
   if (fc.emberglassNote) warningLines.push(fc.emberglassNote);
   const foeIntent = intentForUnit(battle, target.id);
   const intentParts = [];
@@ -1214,7 +1435,7 @@ function drawForecast(ctx, battle) {
   if (intentParts.length) warningLines.push(intentParts.join(' · '));
   ctx.fillStyle = '#ff9d94';
   ctx.font = 'bold 11px system-ui, sans-serif';
-  warningLines.slice(0, 2).forEach((line, i) => ctx.fillText(fitLine(ctx, line, PANEL.w - 24), x + 12, 582 + i * 12));
+  warningLines.slice(0, 3).forEach((line, i) => ctx.fillText(fitLine(ctx, line, PANEL.w - 24), x + 12, 578 + i * 11));
   ctx.font = '13px system-ui, sans-serif';
   ctx.fillStyle = COLORS.gold;
   ctx.font = 'bold 15px system-ui, sans-serif';
@@ -1309,7 +1530,7 @@ function drawTitle(ctx, view, time) {
   ctx.fillStyle = COLORS.dim;
   ctx.font = '15px system-ui, sans-serif';
   const cleared = view.campaign.mapsCleared;
-  ctx.fillText(`Campaign: ${MAPS.length} maps (rout · seize · boss · escape · final stand · night ambush · castle siege · ashen terraces)`, VIEW_W / 2, 434);
+  ctx.fillText(`Campaign: ${MAPS.length} maps (rout · seize · boss · escape · final stand · night ambush · castle siege · ashen terraces · cinderfall basin)`, VIEW_W / 2, 434);
   ctx.fillText(`cleared ${cleared}/${MAPS.length} · total kills ${view.campaign.totalKills} · ${view.campaign.difficulty === 'hard' ? 'HARD' : 'Normal'}${view.campaign.ngPlus ? ` · New Game+ ${view.campaign.ngPlus}` : ''} · heroes promote at Lv5`, VIEW_W / 2, 452);
   drawButtons(ctx, view);
   ctx.textAlign = 'left';
@@ -1469,22 +1690,29 @@ function drawSummary(ctx, view) {
     ...(summary.promotions.length ? [['Promotions', summary.promotions.join(', ')]] : []),
     ...(summary.breaks ? [['Structures broken', `${summary.breaks}`]] : []),
     ...(summary.shatters ? [['Emberglass shattered', `${summary.shatters}`]] : []),
+    ...(summary.tideSweeps ? [['Swept by the Ember Tide', `${summary.tideSweeps}`]] : []),
+    ...(summary.ventsWorked ? [['Ember vents worked', `${summary.ventsWorked}`]] : []),
+    ...(summary.slamHits ? [['Cinder Slam hits', `${summary.slamHits}`]] : []),
     ['Survivors', summary.survivors.join(', ') || 'none'],
     ...(summary.escaped.length ? [['Escaped', summary.escaped.join(', ')]] : []),
     ['Campaign', `${summary.mapsCleared}/${summary.mapsTotal} maps · ${summary.campaignKills} total kills${summary.ngPlus ? ` · NG+${summary.ngPlus}` : ''}`],
   ];
+  // Compact spacing once tide/slam rows join the ledger, so every
+  // row stays clear of the buttons below.
+  const rowGap = rows.length > 10 ? 25 : 34;
+  const rowFont = rows.length > 10 ? '13px system-ui, sans-serif' : '15px system-ui, sans-serif';
   rows.forEach(([label, value], i) => {
-    const y = 262 + i * 34;
+    const y = 262 + i * rowGap;
     ctx.fillStyle = COLORS.dim;
-    ctx.font = '15px system-ui, sans-serif';
-    ctx.fillText(label, x + 40, y);
+    ctx.font = rowFont;
+    ctx.fillText(fitLine(ctx, label, 200), x + 40, y);
     ctx.fillStyle = COLORS.ink;
-    ctx.font = value.length > 42 ? 'bold 12px system-ui, sans-serif' : 'bold 15px system-ui, sans-serif';
+    ctx.font = value.length > 42 ? 'bold 12px system-ui, sans-serif' : `bold ${rowFont}`;
     ctx.fillText(fitLine(ctx, value, 335), x + 250, y);
   });
   if (summary.fallen.length) {
     ctx.fillStyle = COLORS.bad;
-    ctx.fillText(`Fallen forever: ${summary.fallen.join(', ')}`, x + 40, 262 + rows.length * 34);
+    ctx.fillText(`Fallen forever: ${summary.fallen.join(', ')}`, x + 40, 262 + rows.length * rowGap);
   }
   ctx.textAlign = 'left';
   drawButtons(ctx, view);
@@ -1495,8 +1723,9 @@ function drawHelp(ctx) {
   ctx.fillRect(0, 0, VIEW_W, VIEW_H);
   panelBox(ctx, 240, 90, 800, 620, 'HOW TO PLAY — EMBER BANNER');
   const lines = [
-    'Goal: clear 8 maps — rout, seize, two stands against Warlord Malachar, an',
-    'escape, a night ambush, a castle siege, and the Ashen Terraces. Deploy 6 of 8.',
+    'Goal: clear 9 maps — rout, seize, two stands against Warlord Malachar, an',
+    'escape, a night ambush, a castle siege, the Ashen Terraces, and the',
+    'Cinderfall Basin, where the Ember Tide itself fights you. Deploy 6 of 8.',
     '',
     'Your phase: click a blue unit (or Tab to it). Blue tiles are where it can move,',
     'red tiles where it can strike. Click a blue tile to move (path preview follows',
@@ -1520,6 +1749,15 @@ function drawHelp(ctx) {
     'defender. Red arrows telegraph every foe\'s next-phase plan (I toggles);',
     'T shades the intent threat-zone. Plan around the arrows, then strike.',
     '',
+    'Ember Tide (Map 9): molten ember floods low ground one step per turn.',
+    'Pulsing tiles flood next turn — anyone grounded there takes -6 HP and',
+    'is swept uphill; ▲ high ground and fliers are safe. End a turn on a',
+    'brass vent to open it: its channel drains and the tide is barred from',
+    'it (foes slam open vents shut). Every second turn Malachar telegraphs',
+    'a Cinder Slam — a red 3×3 for -8 HP at the enemy phase. Spread out,',
+    'or bait his own troops into the zone. Both hazards are named in the',
+    'forecast, and the AI plans around them exactly as you do.',
+    '',
     'Promotion: at Lv5 a hero promotes on the deploy screen (gold ★ PROMOTE,',
     'or R) — Swordmaster, Sentinel, Sniper, Sage, Bishop, Paladin, General,',
     'Falcon Knight, Sorcerer — with a stronger skill and +5 crit mastery.',
@@ -1528,10 +1766,10 @@ function drawHelp(ctx) {
     'After victory, scrub the replay with , . and start New Game+ to keep',
     'levels, bonds and promotions against stronger foes. I intents, T threat, P save.',
   ];
-  ctx.font = '13.5px system-ui, sans-serif';
+  ctx.font = '12.5px system-ui, sans-serif';
   lines.forEach((line, i) => {
     ctx.fillStyle = COLORS.ink;
-    ctx.fillText(line, 272, 130 + i * 17.5);
+    ctx.fillText(line, 272, 126 + i * 15.2);
   });
   ctx.fillStyle = COLORS.gold;
   ctx.font = 'bold 15px system-ui, sans-serif';

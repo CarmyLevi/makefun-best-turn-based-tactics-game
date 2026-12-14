@@ -1,4 +1,4 @@
-// Maps, terrain and weather for Ember Banner. Eight handcrafted campaign
+// Maps, terrain and weather for Ember Banner. Nine handcrafted campaign
 // maps, each with its own objective and weather, plus a seeded procedural
 // skirmish generator. Terrain drives movement cost, cover and healing,
 // weather bends hit rates, and elevation (0-2) bends them further: high
@@ -6,8 +6,11 @@
 // height entirely. Emberglass tiles are beautiful and treacherous —
 // they crack underfoot and shatter for 5 damage into rubble. The last
 // maps add night fog-of-war with ambushers, a castle siege with
-// ballistae and breakable walls, and the Ashen Terraces, a stepped
-// seize-point climb where every terrace edge is a tactical decision.
+// ballistae and breakable walls, the Ashen Terraces, a stepped
+// seize-point climb, and the Cinderfall Basin, where the Ember Tide —
+// a living flood of molten ember — rises one telegraphed step every
+// turn across the low ground, sweeping anyone it catches, unless a
+// hero works the brass ember vents to drain and redirect it.
 
 export const TERRAIN = {
   '.': { name: 'Plain', cost: 1, def: 0, avo: 0, heal: 0, color: '#8fae5f', dark: '#7c9a50' },
@@ -34,9 +37,32 @@ export const TERRAIN = {
   // it, and a cracked sheet shatters on the next hit or the next turn
   // ended standing on it. Every part of that is named in the forecast.
   E: { name: 'Emberglass', cost: 1, def: 0, avo: 5, heal: 0, color: '#d97b2f', dark: '#c26424' },
+  // Ember vent: a brass sluice-wheel set into the basin rim. A unit that
+  // ends its turn standing on a vent works the wheel: an open vent
+  // drains every flooded tile in its channel back to solid ground and
+  // bars the Ember Tide from that channel while it stays open, so the
+  // flood is redirected to the other side of the basin. Foes work the
+  // wheels too — an enemy ending its turn on your open vent slams it
+  // shut. The tide preview recomputes live, so the wheel's effect is
+  // never a surprise.
+  V: { name: 'Ember Vent', cost: 1, def: 1, avo: 5, heal: 0, color: '#b08a4f', dark: '#97743f' },
 };
 
 export const EMBERGLASS_DAMAGE = 5;
+
+// The Ember Tide: molten ember that floods the low ground (elevation 0)
+// one deterministic step per turn from its source tiles. The next step
+// is always previewed (rules.tidePreview) — tiles that will flood are
+// drawn pulsing, named in every forecast, and avoided by the AI. A unit
+// caught when the tide arrives takes TIDE_DAMAGE and is swept one tile
+// away from the flow (a unit with nowhere to be swept to takes 3 more);
+// fliers hover clear, and the warlord is too rooted to sweep. Flooded
+// tiles become lava (burn 3 at phase start) until an open vent drains
+// their channel back to the ground that was there before.
+export const TIDE_DAMAGE = 6;
+export const TIDE_SWEEP_BONUS = 3;
+export const SLAM_DAMAGE = 8;
+export const SLAM_FLIER_DAMAGE = 4;
 
 // Elevation 0-2. A map may carry an explicit `elevations` grid of digit
 // strings; otherwise height derives from terrain (Hill 1, Peak 2).
@@ -419,6 +445,63 @@ export const MAPS = [
       { turn: 6, cls: 'pegasus', x: 7, y: 0 },
     ],
   },
+  {
+    id: 'cinderfall-basin',
+    name: 'Map 9 · Cinderfall Basin',
+    objective: 'seize',
+    objectiveText: 'Outrun the Ember Tide: seize the cinder shrine on the north plateau.',
+    intro: 'The Ember Tide floods low ground each turn — pulsing tiles flood next (-6 + swept). ▲ is safe. End a turn on a vent to drain its channel. Beware the red Cinder Slam 3×3!',
+    weather: 'storm',
+    deployLimit: 6,
+    par: 14,
+    bossSlam: true,
+    emberTide: {
+      rate: 7,
+      sources: [[3, 10], [4, 10], [5, 10], [6, 10], [7, 10], [8, 10], [9, 10], [10, 10]],
+      vents: [
+        { x: 1, y: 4, name: 'West Vent', zone: { x0: 0, x1: 6 } },
+        { x: 12, y: 4, name: 'East Vent', zone: { x0: 7, x1: 13 } },
+      ],
+    },
+    rows: [
+      '....FF..S..FF.',
+      '.F....TTTT..F.',
+      '....F..EE..F..',
+      '..FF...FF...F.',
+      '.V...F....F.V.',
+      '....E..FF..E..',
+      '..H...FFFF...H',
+      '....F......F..',
+      '.T..H....H..T.',
+      '..FF..E..E.FF.',
+      '...LLLLLLLL...',
+    ],
+    elevations: [
+      '00002222220000',
+      '00002222220000',
+      '00001111111000',
+      '00011000011000',
+      '01110000001110',
+      '00110000001100',
+      '00100000000010',
+      '00000000000000',
+      '01110000001110',
+      '00000000000000',
+      '00000000000000',
+    ],
+    playerSpots: [[1, 8], [3, 8], [10, 8], [12, 8], [5, 8], [8, 8]],
+    enemies: [
+      { cls: 'boss', x: 8, y: 1 }, { cls: 'armor', x: 6, y: 1 },
+      { cls: 'archer', x: 5, y: 2 }, { cls: 'mage', x: 9, y: 2 },
+      { cls: 'spear', x: 7, y: 4 }, { cls: 'blade', x: 6, y: 5 },
+      { cls: 'pegasus', x: 11, y: 3 }, { cls: 'healer', x: 9, y: 0 },
+      { cls: 'darkmage', x: 4, y: 4 }, { cls: 'cavalry', x: 10, y: 6 },
+    ],
+    reinforcements: [
+      { turn: 4, cls: 'cavalry', x: 0, y: 7 }, { turn: 4, cls: 'cavalry', x: 13, y: 7 },
+      { turn: 6, cls: 'pegasus', x: 7, y: 0 },
+    ],
+  },
 ];
 
 export function terrainAt(map, x, y) {
@@ -454,8 +537,11 @@ export function moveCost(map, x, y, cls) {
 
 // A per-battle copy of a map: rows become mutable strings so destroyed
 // walls and bridges can change the ground without corrupting the shared
-// definition, breakables gain live HP, and every emberglass sheet gains
-// a crack state (intact -> cracked -> shattered into rubble).
+// definition, breakables gain live HP, every emberglass sheet gains a
+// crack state (intact -> cracked -> shattered into rubble), and a tide
+// map gains its live Ember Tide state: the flooded tiles (each
+// remembering the ground it covered, so an open vent can restore it)
+// and the brass vents, shut until a unit works one.
 export function cloneMapForBattle(map) {
   const rows = map.rows.slice();
   const breakables = (map.breakables || []).map((b) => ({
@@ -469,11 +555,39 @@ export function cloneMapForBattle(map) {
       if (rows[y][x] === 'E') emberglass.push({ x, y, cracked: false, shattered: false });
     }
   }
+  const tideState = map.emberTide ? {
+    rate: map.emberTide.rate || 7,
+    sources: (map.emberTide.sources || []).map(([x, y]) => ({ x, y })),
+    flooded: [],
+    vents: (map.emberTide.vents || []).map((v) => ({ x: v.x, y: v.y, name: v.name, zone: { ...v.zone }, open: false })),
+    advances: 0,
+  } : null;
   return {
-    ...map, rows, breakables, emberglass,
+    ...map, rows, breakables, emberglass, tideState,
     elevations: map.elevations ? map.elevations.slice() : undefined,
     playerSpots: map.playerSpots.map((s) => s.slice()), enemies: map.enemies.map((e) => ({ ...e })),
   };
+}
+
+export function tideStateOf(map) {
+  return (map && map.tideState) || null;
+}
+
+export function ventAt(map, x, y) {
+  const tide = tideStateOf(map);
+  if (!tide) return null;
+  return tide.vents.find((v) => v.x === x && v.y === y) || null;
+}
+
+export function isTideSource(map, x, y) {
+  const tide = tideStateOf(map);
+  return Boolean(tide && tide.sources.some((s) => s.x === x && s.y === y));
+}
+
+export function floodedAt(map, x, y) {
+  const tide = tideStateOf(map);
+  if (!tide) return null;
+  return tide.flooded.find((f) => f.x === x && f.y === y) || null;
 }
 
 export function emberglassAt(map, x, y) {

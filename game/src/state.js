@@ -1,17 +1,19 @@
-// Campaign and battle state for Ember Banner: an eight-map campaign with
+// Campaign and battle state for Ember Banner: a nine-map campaign with
 // a persistent roster of eight heroes (levels, XP, wounds, bonds and
 // tier-2 promotions carry over), a deployment choice before every map,
 // Normal/Hard difficulty, a permadeath toggle, skirmish mode, New Game+
 // (the same seasoned roster against stronger foes), phase flow, fort
 // healing and lava burns, reinforcements, escapes, night ambushes, siege
 // destruction, emberglass cracking under units that end their turn on
-// it, a per-turn replay history with a concise battle log, cooldown
-// ticks and a localStorage save. Rendering and input read this state;
-// they never own it.
+// it, the Ember Tide flooding the Cinderfall Basin one previewed step
+// per turn (vents worked by units ending their turn on them, the
+// warlord's Cinder Slam landing at the enemy phase), a per-turn replay
+// history with a concise battle log, cooldown ticks and a localStorage
+// save. Rendering and input read this state; they never own it.
 
 import { MAPS, proceduralMap, terrainAt, cloneMapForBattle } from './maps.js';
 import { makePlayerRoster, makeUnit, classOf, bondPartner, bondKey, bondRank, canPromote, promoteUnit, describePromotion } from './classes.js';
-import { checkObjective, visibleTiles, emberglassStandCheck } from './rules.js';
+import { checkObjective, visibleTiles, emberglassStandCheck, advanceTide, toggleVent, computeSlam, resolveSlam } from './rules.js';
 import { makeRng, seedFromText } from './rng.js';
 
 const SAVE_KEY = 'ember-banner-save-v3';
@@ -139,15 +141,29 @@ export function startBattle(campaign, mapIndex, skirmishSeed = null) {
     log: [`${map.name} — ${map.objectiveText}`],
     floats: [],
     banner: 'PLAYER PHASE',
-    stats: { kills: 0, damageDealt: 0, damageTaken: 0, heals: 0, levelUps: [], playerDeaths: 0, promotions: [], breaks: 0, shatters: 0 },
+    stats: { kills: 0, damageDealt: 0, damageTaken: 0, heals: 0, levelUps: [], playerDeaths: 0, promotions: [], breaks: 0, shatters: 0, tideSweeps: 0, ventsWorked: 0, slamHits: 0 },
     // Replay: a snapshot at every turn boundary plus a concise event
     // log, so the victory screen can scrub the battle turn by turn.
     history: [],
     replayLog: [],
   };
+  refreshSlam(battle);
+  if (map.tideState) {
+    pushLog(battle, 'The Ember Tide stirs in the south — pulsing tiles flood next turn. High ground (▲) is safe; work a brass vent to redirect it.');
+    recordReplayEvent(battle, 'The Ember Tide begins to rise.');
+  }
   recordReplayEvent(battle, `Turn 1 — ${map.name}: ${map.objectiveText}`);
   snapshotBattle(battle, 'Turn 1 · deployment');
   return battle;
+}
+
+// The Cinder Slam telegraph for the current turn, mirrored onto the
+// map so forecasts and the AI planner read the same zone the renderer
+// draws. Recomputed whenever the turn rolls over.
+export function refreshSlam(battle) {
+  battle.slam = computeSlam(battle.map, battle.units, battle.turn);
+  battle.map.slamZone = battle.slam;
+  return battle.slam;
 }
 
 // One frozen frame of the battle for the replay scrubber: positions, HP,
@@ -163,6 +179,12 @@ export function snapshotBattle(battle, label) {
     })),
     breakables: (battle.map.breakables || []).map((b) => ({ x: b.x, y: b.y, kind: b.kind, hp: b.hp, maxHp: b.maxHp, destroyed: b.destroyed })),
     emberglass: (battle.map.emberglass || []).map((g) => ({ x: g.x, y: g.y, cracked: g.cracked, shattered: g.shattered })),
+    tide: battle.map.tideState ? {
+      flooded: battle.map.tideState.flooded.map((f) => ({ ...f })),
+      vents: battle.map.tideState.vents.map((v) => ({ x: v.x, y: v.y, name: v.name, open: v.open })),
+      advances: battle.map.tideState.advances,
+    } : null,
+    slam: battle.slam ? { x: battle.slam.x, y: battle.slam.y, turn: battle.slam.turn } : null,
     elevations: battle.map.elevations ? battle.map.elevations.slice() : null,
     rows: battle.map.rows.slice(),
     logTail: battle.log.slice(-3),
@@ -288,9 +310,89 @@ export function spawnReinforcements(battle) {
   return due.length;
 }
 
+// The Cinder Slam lands as the enemy phase opens — exactly where the
+// red zone telegraphed it all player phase. Both sides burn; the
+// warlord alone stands immune at its heart.
+export function applySlam(battle) {
+  if (!battle.slam) return [];
+  const events = resolveSlam(battle.map, battle.units, battle.slam);
+  battle.slam = null;
+  battle.map.slamZone = null;
+  let hits = 0;
+  for (const ev of events) {
+    if (ev.type === 'slam') {
+      battle.floats.push({ x: ev.x, y: ev.y, text: 'CINDER SLAM!', color: '#ff5a3c', age: 0, life: 1.8 });
+      pushLog(battle, 'Malachar slams the cinder down — the telegraphed zone erupts!');
+      recordReplayEvent(battle, 'The Cinder Slam lands where it was telegraphed.');
+    } else if (ev.type === 'slamHit') {
+      hits += 1;
+      const unit = unitById(battle, ev.to);
+      battle.floats.push({ x: unit ? unit.x : ev.x, y: unit ? unit.y : ev.y, text: `SLAM -${ev.dmg}`, color: '#ff9d45', age: 0, life: 1.6 });
+      if (unit) pushLog(battle, `${unit.name} is caught by the Cinder Slam (-${ev.dmg} HP${ev.pushedTo ? ', thrown clear' : ''}).`);
+      if (unit && unit.side === 'player') battle.stats.damageTaken += ev.dmg;
+      if (unit && !unit.alive && unit.side === 'player') battle.stats.playerDeaths += 1;
+      if (unit && !unit.alive && unit.side === 'enemy') battle.stats.kills += 1;
+    }
+  }
+  battle.stats.slamHits = (battle.stats.slamHits || 0) + hits;
+  return events;
+}
+
+// The Ember Tide rises as the new player turn opens: the tiles that
+// pulsed all last turn flood, and grounded units still standing on
+// them are swept. The next preview is already computable the moment
+// this returns, so the player always plans against the real flood.
+export function applyTideAdvance(battle) {
+  if (!battle.map.tideState) return [];
+  const events = advanceTide(battle.map, battle.units);
+  const flooded = events.filter((e) => e.type === 'tideFlood');
+  if (flooded.length) {
+    const mid = flooded[Math.floor(flooded.length / 2)];
+    battle.floats.push({ x: mid.x, y: mid.y, text: 'EMBER TIDE RISES!', color: '#ff9d45', age: 0, life: 1.8 });
+    pushLog(battle, `The Ember Tide rises — ${flooded.length} more tiles flood. The pulsing ground floods next turn; high ground (▲) is safe.`);
+    recordReplayEvent(battle, `The Ember Tide floods ${flooded.length} tiles on turn ${battle.turn}.`);
+  }
+  for (const ev of events) {
+    if (ev.type !== 'tideSweep') continue;
+    battle.stats.tideSweeps = (battle.stats.tideSweeps || 0) + 1;
+    const unit = unitById(battle, ev.to);
+    if (!unit) continue;
+    battle.floats.push({ x: unit.x, y: unit.y, text: ev.sweptTo ? `SWEPT! -${ev.dmg}` : `TIDE -${ev.dmg}`, color: '#ff9d45', age: 0, life: 1.6 });
+    pushLog(battle, ev.anchored
+      ? `The tide burns Malachar (-${ev.dmg} HP) but cannot move him.`
+      : ev.sweptTo
+        ? `The Ember Tide sweeps ${unit.name} to higher ground (-${ev.dmg} HP)!`
+        : `The Ember Tide traps ${unit.name} in the flood (-${ev.dmg} HP)!`);
+    recordReplayEvent(battle, `The Ember Tide catches ${unit.name}.`);
+    if (unit.side === 'player') battle.stats.damageTaken += ev.dmg;
+    if (!unit.alive && unit.side === 'player') battle.stats.playerDeaths += 1;
+    if (!unit.alive && unit.side === 'enemy') battle.stats.kills += 1;
+  }
+  return events;
+}
+
+// A unit ending its turn on a brass vent works the wheel. Opening a
+// vent drains its channel back to solid ground and bars the tide
+// from it; shutting one lets the flood return. Either side can work
+// a vent — the AI will slam your open vent shut if it can reach it.
+export function applyVentWork(battle, unit) {
+  const events = toggleVent(battle.map, battle.units, unit);
+  for (const ev of events) {
+    if (ev.type !== 'vent') continue;
+    battle.stats.ventsWorked = (battle.stats.ventsWorked || 0) + 1;
+    battle.floats.push({ x: ev.x, y: ev.y, text: ev.open ? 'VENT OPEN!' : 'VENT SHUT!', color: ev.open ? '#7ee7d2' : '#ff7b72', age: 0, life: 1.7 });
+    pushLog(battle, ev.open
+      ? `${unit.name} throws the ${ev.name} open — ${ev.drained} flooded tiles drain and the tide is barred from that channel!`
+      : `${unit.name} slams the ${ev.name} shut — the Ember Tide can flood that channel again!`);
+    recordReplayEvent(battle, `${unit.name} ${ev.open ? 'opens' : 'shuts'} the ${ev.name}.`);
+  }
+  return events;
+}
+
 export function endPlayerPhase(battle) {
   battle.campaign.totalTurns += 1;
   snapshotBattle(battle, `Turn ${battle.turn} · enemy phase`);
+  applySlam(battle);
   beginPhase(battle, 'enemy');
   const result = checkObjective(battle.map, battle.units, battle.turn);
   if (result && !battle.result) finishBattle(battle, result);
@@ -299,7 +401,13 @@ export function endPlayerPhase(battle) {
 export function endEnemyPhase(battle) {
   battle.turn += 1;
   beginPhase(battle, 'player');
+  applyTideAdvance(battle);
   spawnReinforcements(battle);
+  refreshSlam(battle);
+  if (battle.slam) {
+    pushLog(battle, 'Malachar raises his maul — a Cinder Slam is telegraphed (red 3×3, -8 HP at the enemy phase). Spread out!');
+    recordReplayEvent(battle, 'A Cinder Slam is telegraphed.');
+  }
   snapshotBattle(battle, `Turn ${battle.turn} · your move`);
   const result = checkObjective(battle.map, battle.units, battle.turn);
   if (result && !battle.result) finishBattle(battle, result);
@@ -327,11 +435,13 @@ export function applyEmberglassStand(battle, unit) {
   return events;
 }
 
-// After every action: the acting unit's emberglass gives way, heroes
-// ending their turn on an escape gate slip away, then the objective
-// is judged.
+// After every action: the acting unit's emberglass gives way, a unit
+// ending its turn on a brass vent works the wheel (draining or
+// releasing the Ember Tide), heroes ending their turn on an escape
+// gate slip away, then the objective is judged.
 export function afterAction(battle, justActed = null) {
   if (justActed) applyEmberglassStand(battle, justActed);
+  if (justActed && justActed.alive) applyVentWork(battle, justActed);
   if (battle.map.objective === 'escape') {
     for (const unit of battle.units) {
       if (!unit.alive || unit.side !== 'player' || !unit.acted) continue;
@@ -438,6 +548,9 @@ export function runSummary(battle) {
     promotions: (battle.stats.promotions || []).slice(),
     breaks: battle.stats.breaks || 0,
     shatters: battle.stats.shatters || 0,
+    tideSweeps: battle.stats.tideSweeps || 0,
+    ventsWorked: battle.stats.ventsWorked || 0,
+    slamHits: battle.stats.slamHits || 0,
     logSummary: battleLogSummary(battle),
     replayTurns: battle.history.length,
     ngPlus: campaign.ngPlus || 0,
@@ -492,6 +605,7 @@ export function saveGame(campaign, battle) {
         reinforcementsPending: battle.reinforcementsPending,
         mapRows: battle.map.rows, breakables: battle.map.breakables,
         emberglass: battle.map.emberglass, elevations: battle.map.elevations,
+        tideState: battle.map.tideState, slam: battle.slam,
         history: battle.history, replayLog: battle.replayLog,
       } : null,
     };
@@ -522,6 +636,8 @@ export function loadGame() {
       if (data.battle.breakables) battle.map.breakables = data.battle.breakables;
       if (data.battle.emberglass) battle.map.emberglass = data.battle.emberglass;
       if (data.battle.elevations) battle.map.elevations = data.battle.elevations;
+      if (data.battle.tideState) battle.map.tideState = data.battle.tideState;
+      if (data.battle.slam !== undefined) { battle.slam = data.battle.slam; battle.map.slamZone = data.battle.slam; }
       if (data.battle.history) battle.history = data.battle.history;
       if (data.battle.replayLog) battle.replayLog = data.battle.replayLog;
       battle.log = ['Save loaded. The banner holds.'];

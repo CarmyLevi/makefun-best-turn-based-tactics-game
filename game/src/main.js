@@ -2,13 +2,17 @@
 // movement along real paths, resolves combat and siege battering through
 // rules.js (emberglass shattering included), records replay events for
 // the victory scrubber, sequences the enemy phase one AI plan at a time
-// (ambushes, bridge-cutting and all — the same plans the red intent
-// arrows telegraphed during the player phase), and routes buttons
-// including promotion badges and New Game+.
+// (ambushes, bridge-cutting, vent-sabotage and tide-dodging included —
+// the same plans the red intent arrows telegraphed during the player
+// phase), lands the telegraphed Cinder Slam as the enemy phase opens
+// and raises the Ember Tide as each new player turn begins (both via
+// state.js, so the log, floats and replay all tell the same story),
+// and routes buttons including promotion badges and New Game+.
 // Screenshot mode (?shot=cover|enemy|roster|victory) stages a frozen
-// real frame: the Ashen Terraces cover with intent arrows, high-ground
-// forecast and shattered emberglass, the night ambush, the deploy
-// screen with PROMOTE badges, and the replay victory screen.
+// real frame: the Cinderfall Basin cover with the Ember Tide mid-rise,
+// a drained vent channel, a telegraphed Cinder Slam and intent arrows,
+// the night ambush, the deploy screen with PROMOTE badges, and the
+// replay victory screen.
 
 import { draw, VIEW_W, VIEW_H } from './render.js';
 import { attachInput, deselect, undoMove, selectedUnit } from './input.js';
@@ -383,15 +387,18 @@ function startEnemyPhase() {
   const battle = view.battle;
   if (!battle || battle.result) return;
   deselect(battle);
+  const slamWasTelegraphed = Boolean(battle.slam);
   endPlayerPhase(battle);
+  if (slamWasTelegraphed) sfx.crit();
   if (battle.result) {
-    // Phase-start upkeep (lava) can end the battle before the enemy moves.
+    // Phase-start upkeep (lava, the Cinder Slam) can end the battle
+    // before the enemy moves.
     view.screen = 'summary';
     if (battle.result === 'victory') sfx.victory(); else sfx.defeat();
     return;
   }
   sfx.phase();
-  announce('Enemy phase.');
+  announce(slamWasTelegraphed ? 'The Cinder Slam lands! Enemy phase.' : 'Enemy phase.');
   view.enemyQueue = battle.units.filter((u) => u.alive && u.side === 'enemy')
     .sort((a, b) => b.spd - a.spd);
   view.enemyTimer = 0.55;
@@ -408,7 +415,10 @@ function runEnemyStep() {
       if (battle.result === 'victory') sfx.victory(); else sfx.defeat();
     } else {
       sfx.phase();
-      announce(`Turn ${battle.turn}. Your move.`);
+      // The tide rose and the slam may be telegraphing again: say so.
+      const tideNote = battle.map.tideState ? ' The Ember Tide rises — pulsing tiles flood next turn.' : '';
+      const slamNote = battle.slam ? ' A Cinder Slam is telegraphed — spread out!' : '';
+      announce(`Turn ${battle.turn}. Your move.${tideNote}${slamNote}`);
     }
     return;
   }

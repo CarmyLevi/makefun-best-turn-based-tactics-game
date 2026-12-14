@@ -4,8 +4,10 @@
 // the dossier it validates every screenshot against the scorer's caps
 // locally — count, byte size, real PNG/JPEG structure, long side at most
 // 1280 and short side at least 480 — so a bad capture fails here with a
-// readable reason instead of at the gate. The v4 build ships eight maps
-// (night ambush, castle siege and the Ashen Terraces included), tier-2
+// readable reason instead of at the gate. The v5 build ships nine maps
+// (night ambush, castle siege, the Ashen Terraces and the Cinderfall
+// Basin included), the living Ember Tide with brass vents that drain
+// and redirect it, Malachar's telegraphed Cinder Slam, tier-2
 // promotions, enemy intent telegraphs, elevation, shattering
 // emberglass, a replay scrubber and New Game+; the screenshot gate is
 // unchanged.
@@ -101,7 +103,7 @@ if (shotProblems.length > 0) {
       game_path_max_bytes: 1000,
     });
     writeFileSync(join(out, 'dossier.json'), dossier);
-    console.log(`main.ts: dossier.json written (${dossier.length} bytes) — Ember Banner v4: 8 maps, intent telegraphs, elevation, emberglass, tier-2 promotions, siege, replay, NG+`);
+    console.log(`main.ts: dossier.json written (${dossier.length} bytes) — Ember Banner v5: 9 maps, Ember Tide + vents, Cinder Slam, intent telegraphs, elevation, emberglass, tier-2 promotions, siege, replay, NG+`);
   } catch (err) {
     if (!(err instanceof DossierError)) throw err;
     console.error(`main.ts: no dossier.json written: ${err.message}`);

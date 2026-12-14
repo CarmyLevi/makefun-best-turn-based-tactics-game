@@ -1,18 +1,21 @@
 // Mouse and keyboard input for Ember Banner. Clicks select units, preview
 // paths, move, open the damage forecast and confirm strikes; siege walls
-// and bridges open their own battering forecast; deploy cards carry gold
-// promotion badges; the victory replay scrubs with , and . keys. T
-// toggles the intent threat-zone (tiles next phase's arrows can reach),
-// I toggles the enemy intent arrows themselves. The keyboard mirrors all
-// of it (cursor keys, Tab to cycle, Enter to confirm, Esc to undo a move
-// before acting). This module decides what an input means and calls
-// hooks for anything animated; rules stay in rules.js.
+// and bridges open their own battering forecast; a unit standing on a
+// brass ember vent works its wheel by waiting there (click the vent,
+// Space, or the Wait button — state.afterAction drains or releases the
+// Ember Tide); deploy cards carry gold promotion badges; the victory
+// replay scrubs with , and . keys. T toggles the intent threat-zone
+// (tiles next phase's arrows can reach), I toggles the enemy intent
+// arrows themselves. The keyboard mirrors all of it (cursor keys, Tab
+// to cycle, Enter to confirm, Esc to undo a move before acting). This
+// module decides what an input means and calls hooks for anything
+// animated; rules stay in rules.js.
 
 import { pixelToTile, computeButtons, deployCardRects, promoRects } from './render.js';
 import { reachableTiles, canAttackFrom, forecastBreakable, unitAt, key } from './rules.js';
 import { unitById } from './state.js';
 import { classOf } from './classes.js';
-import { breakableAt } from './maps.js';
+import { breakableAt, ventAt } from './maps.js';
 import { sfx } from './audio.js';
 
 export function selectedUnit(battle) {
@@ -164,6 +167,13 @@ export function clickTile(view, hooks, tile) {
 
   // After moving, clicking your own tile waits.
   if (battle.mode === 'moved' && clicked === unit) {
+    hooks.wait(unit);
+    return true;
+  }
+
+  // Standing on a brass vent: clicking the vent works its wheel now
+  // (waiting there is what turns it — see state.applyVentWork).
+  if (clicked === unit && ventAt(battle.map, tile.x, tile.y)) {
     hooks.wait(unit);
     return true;
   }

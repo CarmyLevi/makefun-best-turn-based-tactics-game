@@ -9,7 +9,12 @@
 // comes close; siege crews batter walls down when no foe is reachable
 // and race for seize points. Ground units climb terraces for high
 // ground and avoid ending a turn on emberglass that would shatter
-// under them. Every plan it returns is legal by construction: the
+// under them. On a tide map the planner reads the same Ember Tide
+// preview and Cinder Slam zone the player sees: it refuses to end a
+// turn where the flood arrives next turn or the slam lands, values
+// high ground doubly while the tide is rising, and works the brass
+// vents — heroes open shut vents to drain the flood, foes slam open
+// vents shut to let it back in. Every plan it returns is legal by construction: the
 // destination comes from reachableTiles and the target from the real
 // attack range, which the node tests verify.
 //
@@ -21,8 +26,8 @@
 // the AI would execute if the enemy phase started now — recomputed
 // live whenever the board changes, never decoration.
 
-import { reachableTiles, forecast, forecastBreakable, healAmount, manhattan, key, dangerTilesForSide, visibleTiles, attackTilesFrom } from './rules.js';
-import { terrainAt, MAP_W, MAP_H, elevationAt, emberglassAt, isFlierCls } from './maps.js';
+import { reachableTiles, forecast, forecastBreakable, healAmount, manhattan, key, dangerTilesForSide, visibleTiles, attackTilesFrom, tidePreviewSet, inSlamZone } from './rules.js';
+import { terrainAt, MAP_W, MAP_H, elevationAt, emberglassAt, isFlierCls, ventAt } from './maps.js';
 import { classOf, baseClassOf } from './classes.js';
 
 export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
@@ -35,6 +40,27 @@ export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
   const vis = visibleTiles(map, units, unit.side);
   const foes = map.fogOfWar ? allFoes.filter((f) => vis.has(key(f.x, f.y))) : allFoes;
   const reach = reachableTiles(map, units, unit);
+  // The living battlefield, read exactly as the player reads it: tiles
+  // the Ember Tide floods next turn, and the Cinder Slam zone landing
+  // at the enemy phase. Grounded units pay dearly for ending on either.
+  const tideSet = tidePreviewSet(map);
+  const slam = map.slamZone || null;
+  const hazardAt = (x, y) => {
+    if (isFlierCls(unit.cls)) return inSlamZone(slam, x, y) ? 10 : 0;
+    let h = 0;
+    if (tideSet.has(key(x, y))) h += 30;
+    if (inSlamZone(slam, x, y)) h += 26;
+    return h;
+  };
+  // Vent work: ending a turn on a brass vent works its wheel. Heroes
+  // open shut vents (drain + bar the flood); foes slam open vents
+  // shut (let the flood back in). Worth a detour, never a death.
+  const ventScore = (x, y) => {
+    const vent = ventAt(map, x, y);
+    if (!vent) return 0;
+    if (unit.side === 'player') return vent.open ? 0 : 16;
+    return vent.open ? 16 : 0;
+  };
 
   // Ambushers lie still in the dark until a foe comes within 4 tiles
   // of them personally: the night map's first strike belongs to
@@ -73,7 +99,9 @@ export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
     const elevHere = isFlierCls(unit.cls) ? 0 : elevationAt(map, end.x, end.y);
     const glassHere = !isFlierCls(unit.cls) ? emberglassAt(map, end.x, end.y) : null;
     const coverScore = terrain.def * 1.2 + terrain.avo / 12 + Math.max(0, terrain.heal) * 0.6 - (terrain.heal < 0 ? 14 : 0)
-      + elevHere * 2.5 - (glassHere ? (glassHere.cracked ? 16 : 8) : 0);
+      + elevHere * 2.5 - (glassHere ? (glassHere.cracked ? 16 : 8) : 0)
+      - hazardAt(end.x, end.y) + ventScore(end.x, end.y)
+      + (tideSet.size && elevHere > 0 ? 3 : 0);
     for (const foe of foes) {
       const fc = forecast(map, unit, foe, end.x, end.y, units, opts.bonds || null);
       if (!fc.inRange) continue;
@@ -104,6 +132,12 @@ export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
       score += (fc.elevDiff || 0) * 3;
       if (fc.emberglass && fc.emberglass.attackerShatters) score -= fc.lethal ? 2 : 9;
       if (fc.emberglass && fc.emberglass.defenderShatters) score += 4;
+      // The ground is a weapon too: a foe standing where the tide
+      // floods or the slam lands is already half-beaten — press it,
+      // but never trade your own footing in the flood for the kill.
+      if (fc.tide && fc.tide.defenderFloods && !isFlierCls(foe.cls)) score += 5;
+      if (fc.tide && fc.tide.defenderInSlam) score += 4;
+      if (fc.tide && fc.tide.attackerFloods && !isFlierCls(unit.cls)) score -= fc.lethal ? 6 : 18;
       score -= entry.cost * 0.12;
       if (!best || score > best.score) {
         best = { type: 'attack', x: end.x, y: end.y, path: entry.path, targetId: foe.id, score };
@@ -136,6 +170,11 @@ export function planEnemyTurn(map, units, unit, focusId = null, opts = {}) {
       if (glass) score -= glass.cracked ? 18 : 9;
     }
     if (danger.has(key(end.x, end.y))) score -= 6;
+    // Advance out of the flood's path and out of the slam zone; a
+    // vent worth working pulls the advance toward the basin rim.
+    score -= hazardAt(end.x, end.y);
+    score += ventScore(end.x, end.y);
+    if (tideSet.size && !isFlierCls(unit.cls) && elevationAt(map, end.x, end.y) > 0) score += 3;
     // On a defend map the squad races for the golden point itself;
     // on a seize map the attacking side does the same (castle siege).
     if (map.objective === 'defend' && map.rows[end.y][end.x] === 'S') score += 40;
@@ -157,6 +196,7 @@ function planHeal(map, units, unit, reach, allies) {
   const wounded = allies.filter((a) => a !== unit && a.hp < a.maxHp).sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp);
   if (wounded.length === 0) return null;
   const amount = healAmount(unit);
+  const tideSet = tidePreviewSet(map);
   let best = null;
   for (const entry of reach.values()) {
     const end = entry.path[entry.path.length - 1];
@@ -164,7 +204,10 @@ function planHeal(map, units, unit, reach, allies) {
       const d = manhattan(end, ally);
       if (d < 1 || d > 2) continue;
       const restored = Math.min(amount, ally.maxHp - ally.hp);
-      const score = restored * 3 - entry.cost * 0.2 + terrainAt(map, end.x, end.y).def;
+      // Mend from dry, unslammed ground when the basin offers it.
+      const hazard = (!isFlierCls(unit.cls) && tideSet.has(key(end.x, end.y)) ? 24 : 0)
+        + (inSlamZone(map.slamZone || null, end.x, end.y) ? 20 : 0);
+      const score = restored * 3 - entry.cost * 0.2 + terrainAt(map, end.x, end.y).def - hazard;
       if (!best || score > best.score) best = { type: 'heal', x: end.x, y: end.y, path: entry.path, targetId: ally.id, score };
     }
   }
@@ -180,11 +223,13 @@ function planRetreat(map, units, unit, reach, foes) {
     let score = nearest * 2 + terrain.heal * 4 + terrain.def * 2 + terrain.avo / 10;
     if (terrain.heal > 0) score += 8;
     // A hurt unit retreats uphill and never onto glass that would
-    // shatter under it.
+    // shatter under it — nor into the tide's next step or the slam.
     if (!isFlierCls(unit.cls)) {
       score += elevationAt(map, end.x, end.y) * 2;
       if (emberglassAt(map, end.x, end.y)) score -= 14;
+      if (tidePreviewSet(map).has(key(end.x, end.y))) score -= 30;
     }
+    if (inSlamZone(map.slamZone || null, end.x, end.y)) score -= 26;
     if (!best || score > best.score) best = { type: 'retreat', x: end.x, y: end.y, path: entry.path, score };
   }
   return best;
@@ -292,6 +337,11 @@ export function enemyIntents(map, units, opts = {}) {
       breakTile: plan.type === 'break' ? { x: plan.breakX, y: plan.breakY } : null,
       score: plan.score || 0,
     };
+    // A plan ending on a brass vent works its wheel at turn's end —
+    // telegraph that too, so a foe marching to slam your vent shut
+    // is never a surprise.
+    const destVent = ventAt(map, intent.to.x, intent.to.y);
+    if (destVent) { intent.ventName = destVent.name; intent.ventOpen = destVent.open; }
     if (plan.type === 'attack') {
       const target = byId.get(plan.targetId);
       if (target) {
@@ -302,6 +352,7 @@ export function enemyIntents(map, units, opts = {}) {
           dmg: fc.atk.dmg, strikes: fc.atkStrikes, hit: fc.atk.hit, crit: fc.atk.crit,
           lethal: fc.lethal, expected: fc.expected, elevNote: fc.elevNote,
           counterLethal: fc.counterLethal,
+          tideNote: fc.tideNote || '',
         };
         // Apply the strike deterministically (forecast damage, no RNG)
         // so later enemies plan against the board this strike creates:
@@ -356,11 +407,12 @@ export function intentLabel(intent) {
   if (!intent) return '';
   if (intent.type === 'attack' && intent.forecast) {
     const f = intent.forecast;
-    return `strike ${intent.targetName} · ${f.dmg}${f.strikes > 1 ? ` ×${f.strikes}` : ''} dmg · ${f.hit}% hit${f.lethal ? ' · LETHAL' : ''}${f.elevNote ? ` · ${f.elevNote}` : ''}`;
+    return `strike ${intent.targetName} · ${f.dmg}${f.strikes > 1 ? ` ×${f.strikes}` : ''} dmg · ${f.hit}% hit${f.lethal ? ' · LETHAL' : ''}${f.elevNote ? ` · ${f.elevNote}` : ''}${f.tideNote ? ` · ${f.tideNote}` : ''}`;
   }
   if (intent.type === 'heal') return `heal ${intent.targetName} +${intent.healAmount}`;
   if (intent.type === 'break') return 'batter the structure';
   if (intent.type === 'retreat') return 'retreat to heal';
+  if (intent.ventName) return intent.ventOpen ? `shut the ${intent.ventName}` : `work the ${intent.ventName}`;
   if (intent.type === 'move') return 'advance';
   return 'hold position';
 }

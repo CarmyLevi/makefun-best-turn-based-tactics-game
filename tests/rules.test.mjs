@@ -3,12 +3,14 @@
 // and emberglass in the forecast, enemy intent telegraphs from the AI
 // planner, AI plan legality, seeded RNG determinism, objectives, XP
 // growth, tier-2 promotions, night fog-of-war, siege destruction and
-// ballistae, replay history and New Game+. Run: node --test tests/
+// ballistae, the Ember Tide (preview honesty, sweeping, vent drainage
+// and redirection), the telegraphed Cinder Slam, AI hazard avoidance
+// and vent sabotage, replay history and New Game+. Run: node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { makeRng, seedFromText } from '../game/src/rng.js';
-import { MAPS, proceduralMap, terrainAt, moveCost, WEATHER, breakableAt, elevationAt, elevationMods, emberglassAt, EMBERGLASS_DAMAGE } from '../game/src/maps.js';
+import { MAPS, proceduralMap, terrainAt, terrainChar, moveCost, WEATHER, breakableAt, elevationAt, elevationMods, emberglassAt, EMBERGLASS_DAMAGE, ventAt, floodedAt, TIDE_DAMAGE, SLAM_DAMAGE } from '../game/src/maps.js';
 import { makeUnit, makePlayerRoster, triangleBonus, CLASSES, bondRank, bondPartner, canPromote, promoteUnit, PROMO_LEVEL, PROMOTION_GAINS, isTier2 } from '../game/src/classes.js';
 import {
   reachableTiles, attackTilesFrom, forecast, resolveCombat, grantXp,
@@ -16,9 +18,10 @@ import {
   weatherMods, supportBonus, checkBossPhase, forecastBreakable, attackBreakable,
   visibleTiles, isVisibleTo, healAmount, radianceSplash, attackRangeOf,
   emberglassStandCheck, shatterEmberglass,
+  tidePreview, tidePreviewSet, advanceTide, toggleVent, computeSlam, resolveSlam, inSlamZone,
 } from '../game/src/rules.js';
 import { planEnemyTurn, isLegalPlan, enemyIntents, intentThreatTiles, intentLabel } from '../game/src/ai.js';
-import { newCampaign, newGamePlus, startBattle, endEnemyPhase, afterAction, runSummary, deployedRoster, promoteHero, replayFrame, battleLogSummary, snapshotBattle, recordReplayEvent } from '../game/src/state.js';
+import { newCampaign, newGamePlus, startBattle, endPlayerPhase, endEnemyPhase, afterAction, runSummary, deployedRoster, promoteHero, replayFrame, battleLogSummary, snapshotBattle, recordReplayEvent, refreshSlam } from '../game/src/state.js';
 
 function duel(mapIndex = 0) {
   const campaign = newCampaign(42, false);
@@ -220,8 +223,8 @@ test('campaign battle starts with 6 heroes and enemies placed', () => {
   assert.equal(spots.size, battle.units.length, 'no stacked units');
 });
 
-test('all eight campaign maps are well-formed and passable', () => {
-  assert.equal(MAPS.length, 8);
+test('all nine campaign maps are well-formed and passable', () => {
+  assert.equal(MAPS.length, 9);
   for (const map of MAPS) {
     assert.equal(map.rows.length, 11, map.id);
     assert.ok(map.rows.every((r) => r.length === 14), `${map.id} rows are 14 wide`);
@@ -246,6 +249,14 @@ test('all eight campaign maps are well-formed and passable', () => {
   assert.ok(MAPS[7].elevations.every((r) => r.length === 14), 'terraces carry an elevation grid');
   assert.equal(elevationAt(MAPS[7], 8, 0), 2, 'the shrine plateau is elevation 2');
   assert.equal(elevationAt(MAPS[7], 6, 9), 0, 'deployment ground is flat');
+  assert.equal(MAPS[8].id, 'cinderfall-basin');
+  assert.equal(MAPS[8].objective, 'seize', 'basin seizes the cinder shrine');
+  assert.equal(MAPS[8].bossSlam, true, 'the basin warlord slams');
+  assert.ok(MAPS[8].emberTide && MAPS[8].emberTide.sources.length >= 4, 'the basin has tide sources');
+  assert.equal(MAPS[8].emberTide.vents.length, 2, 'two brass vents guard the channels');
+  for (const v of MAPS[8].emberTide.vents) assert.equal(MAPS[8].rows[v.y][v.x], 'V', 'vent sits on its tile');
+  assert.equal(elevationAt(MAPS[8], 8, 0), 2, 'the cinder shrine plateau is elevation 2');
+  assert.equal(elevationAt(MAPS[8], 6, 9), 0, 'the basin floor is tide ground');
   for (const map of MAPS) {
     if (!map.elevations) continue;
     assert.equal(map.elevations.length, 11, `${map.id} elevation rows`);
@@ -927,4 +938,223 @@ test('AI-vs-AI battles on night, siege and terraces maps always terminate', () =
     }
     assert.ok(result === 'victory' || result === 'defeat', `map ${mapIndex} terminated with ${result}`);
   }
+});
+
+test('ember tide preview is deterministic, low-ground only and capped by rate', () => {
+  const battle = duel(8);
+  const a = tidePreview(battle.map);
+  const b = tidePreview(battle.map);
+  assert.deepEqual(a, b, 'same board, same flood');
+  assert.ok(a.length > 0 && a.length <= battle.map.tideState.rate, 'preview respects the rate');
+  for (const t of a) {
+    assert.equal(elevationAt(battle.map, t.x, t.y), 0, 'only low ground floods');
+    assert.ok(t.y < 10, 'the tide rises north of its source row');
+    assert.ok(!['X', 'W', 'G', 'S', 'T', 'A', 'V', 'L'].includes(terrainChar(battle.map, t.x, t.y)), 'protected ground never floods');
+  }
+  const dry = duel(0);
+  assert.deepEqual(tidePreview(dry.map), [], 'no tide on a dry map');
+});
+
+test('ember tide advance floods exactly the preview and sweeps grounded units', () => {
+  const battle = duel(8);
+  const preview = tidePreview(battle.map);
+  const blade = battle.units.find((u) => u.cls === 'blade' && u.side === 'player');
+  const pegasus = makeUnit('pegasus', 'player', 'TestFlier', 31);
+  battle.units.push(pegasus);
+  const boss = battle.units.find((u) => u.cls === 'boss');
+  const spot = preview[2];
+  blade.x = spot.x; blade.y = spot.y;
+  const bladeHp = blade.hp;
+  pegasus.x = preview[3].x; pegasus.y = preview[3].y;
+  const flierHp = pegasus.hp;
+  boss.x = preview[4].x; boss.y = preview[4].y;
+  const bossHp = boss.hp;
+  const events = advanceTide(battle.map, battle.units);
+  const flooded = events.filter((e) => e.type === 'tideFlood').map((e) => key(e.x, e.y)).sort();
+  assert.deepEqual(flooded, preview.map((t) => key(t.x, t.y)).sort(), 'the advance floods exactly what pulsed');
+  for (const t of preview) assert.equal(terrainChar(battle.map, t.x, t.y), 'L', 'flooded ground becomes lava');
+  assert.equal(blade.hp, bladeHp - TIDE_DAMAGE, 'swept unit takes tide damage');
+  assert.ok(!(blade.x === spot.x && blade.y === spot.y), 'swept unit is thrown off the flooded tile');
+  assert.equal(pegasus.hp, flierHp, 'fliers hover over the tide');
+  assert.equal(boss.hp, bossHp - TIDE_DAMAGE, 'the warlord burns');
+  assert.equal(boss.x, preview[4].x, 'the warlord is too rooted to sweep');
+  assert.equal(boss.y, preview[4].y);
+  const sweep = events.find((e) => e.type === 'tideSweep' && e.to === blade.id);
+  assert.ok(sweep && sweep.sweptTo, 'the sweep event names the landing tile');
+});
+
+test('ember vents drain their channel, bar the preview and redirect the flood', () => {
+  const battle = duel(8);
+  advanceTide(battle.map, battle.units);
+  advanceTide(battle.map, battle.units);
+  const westFlooded = battle.map.tideState.flooded.filter((f) => f.x <= 6);
+  assert.ok(westFlooded.length > 0, 'the west channel flooded first');
+  const sera = battle.units.find((u) => u.cls === 'spear' && u.side === 'player');
+  sera.x = 1; sera.y = 4;
+  const events = toggleVent(battle.map, battle.units, sera);
+  const vent = ventAt(battle.map, 1, 4);
+  assert.equal(vent.open, true, 'the vent opens');
+  assert.ok(events.some((e) => e.type === 'vent' && e.open && e.drained === westFlooded.length), 'the drain is reported honestly');
+  assert.equal(battle.map.tideState.flooded.filter((f) => f.x <= 6).length, 0, 'west channel drained');
+  for (const f of westFlooded) assert.equal(terrainChar(battle.map, f.x, f.y), f.orig, 'drained ground is restored');
+  const preview = tidePreview(battle.map);
+  assert.ok(preview.every((t) => t.x >= 7), 'the open vent bars its channel — the flood is redirected east');
+  // Shutting the vent lets the tide back in.
+  toggleVent(battle.map, battle.units, sera);
+  assert.equal(vent.open, false);
+  assert.ok(tidePreview(battle.map).some((t) => t.x <= 6), 'a shut vent releases the channel');
+  // Ending a turn on a vent works it through state.afterAction.
+  sera.acted = true;
+  afterAction(battle, sera);
+  assert.equal(vent.open, true, 'afterAction works the vent');
+  assert.equal(battle.stats.ventsWorked, 1, 'the vent work is counted');
+});
+
+test('forecast names tide and slam danger for both sides', () => {
+  const battle = duel(8);
+  battle.turn = 2;
+  refreshSlam(battle);
+  const blade = battle.units.find((u) => u.cls === 'blade' && u.side === 'player');
+  const spear = battle.units.find((u) => u.cls === 'spear' && u.side === 'enemy');
+  const preview = tidePreview(battle.map);
+  blade.x = preview[0].x; blade.y = preview[0].y;
+  spear.x = blade.x + 1; spear.y = blade.y;
+  const fc = forecast(battle.map, blade, spear, blade.x, blade.y, battle.units, battle.bonds);
+  assert.equal(fc.tide.attackerFloods, true, 'attacker stands in the preview');
+  assert.match(fc.tideNote, /Ember Tide floods here next turn/);
+  // Slam honesty: cluster heroes, telegraph, and read it in the forecast.
+  const heroes = battle.units.filter((u) => u.side === 'player');
+  heroes[0].x = 6; heroes[0].y = 6;
+  heroes[1].x = 7; heroes[1].y = 6;
+  heroes[2].x = 7; heroes[2].y = 7;
+  refreshSlam(battle);
+  assert.ok(battle.slam, 'slam telegraphed on an even turn');
+  spear.x = battle.slam.x; spear.y = battle.slam.y - 1;
+  heroes[0].x = battle.slam.x; heroes[0].y = battle.slam.y + 1;
+  const fc2 = forecast(battle.map, heroes[0], spear, heroes[0].x, heroes[0].y, battle.units, battle.bonds);
+  assert.equal(fc2.tide.attackerInSlam, true);
+  assert.equal(fc2.tide.defenderInSlam, true);
+  assert.match(fc2.tideNote, /Cinder Slam zone/);
+});
+
+test('cinder slam telegraphs on even turns and burns both sides', () => {
+  const battle = duel(8);
+  assert.equal(computeSlam(battle.map, battle.units, 1), null, 'no slam on turn 1');
+  assert.equal(computeSlam(battle.map, battle.units, 3), null, 'odd turns recharge');
+  const heroes = battle.units.filter((u) => u.side === 'player');
+  heroes[0].x = 6; heroes[0].y = 6;
+  heroes[1].x = 7; heroes[1].y = 6;
+  heroes[2].x = 7; heroes[2].y = 7;
+  heroes[3].x = 12; heroes[3].y = 1;
+  heroes[4].x = 0; heroes[4].y = 0;
+  heroes[5].x = 13; heroes[5].y = 0;
+  const slam = computeSlam(battle.map, battle.units, 2);
+  assert.ok(slam, 'slam telegraphed on turn 2');
+  assert.equal(slam.x, 7, 'centred on the densest hero cluster');
+  assert.equal(slam.y, 6);
+  assert.equal(slam.tiles.length, 9, 'a 3x3 zone');
+  const blade = battle.units.find((u) => u.cls === 'blade' && u.side === 'enemy');
+  blade.x = 6; blade.y = 5;
+  const boss = battle.units.find((u) => u.cls === 'boss');
+  boss.x = 7; boss.y = 5;
+  const flier = makeUnit('pegasus', 'enemy', 'TestFlier', 32);
+  flier.x = 8; flier.y = 7;
+  battle.units.push(flier);
+  const hpBefore = new Map(battle.units.map((u) => [u.id, u.hp]));
+  const events = resolveSlam(battle.map, battle.units, slam);
+  assert.ok(events.some((e) => e.type === 'slam'));
+  assert.equal(heroes[0].hp, hpBefore.get(heroes[0].id) - SLAM_DAMAGE, 'heroes burn');
+  assert.equal(blade.hp, hpBefore.get(blade.id) - SLAM_DAMAGE, 'the warlord\'s own troops burn too');
+  assert.equal(boss.hp, hpBefore.get(boss.id), 'the warlord stands immune');
+  assert.equal(flier.hp, hpBefore.get(flier.id) - 4, 'fliers take half');
+  assert.ok(!inSlamZone(slam, heroes[3].x, heroes[3].y), 'distant heroes are safe');
+  assert.equal(heroes[3].hp, hpBefore.get(heroes[3].id));
+});
+
+test('AI refuses tide and slam ground and sabotages open vents', () => {
+  const battle = duel(8);
+  battle.turn = 2;
+  refreshSlam(battle);
+  const previewSet = tidePreviewSet(battle.map);
+  for (const enemy of battle.units.filter((u) => u.side === 'enemy')) {
+    const plan = planEnemyTurn(battle.map, battle.units, enemy, null, { bonds: battle.bonds });
+    assert.ok(isLegalPlan(battle.map, battle.units, enemy, plan), 'hazard-aware plans stay legal');
+    if (plan.x !== undefined && enemy.cls !== 'pegasus') {
+      assert.ok(!previewSet.has(key(plan.x, plan.y)), `${enemy.cls} does not end its turn in the flood preview`);
+      assert.ok(!inSlamZone(battle.slam, plan.x, plan.y), `${enemy.cls} steps out of the slam zone`);
+    }
+  }
+  // Vent sabotage: open the west vent, park a foe beside it with no
+  // strike in reach, and the planner marches onto the wheel to shut it.
+  const sera = battle.units.find((u) => u.cls === 'spear' && u.side === 'player');
+  sera.x = 1; sera.y = 4;
+  toggleVent(battle.map, battle.units, sera);
+  sera.x = 12; sera.y = 8;
+  for (const hero of battle.units.filter((u) => u.side === 'player')) { hero.x = 12; hero.y = 0; hero.hp = hero.maxHp; }
+  battle.units.filter((u) => u.side === 'player').forEach((h, i) => { h.x = 11 + (i % 2); h.y = i; });
+  const cavalry = battle.units.find((u) => u.cls === 'cavalry' && u.side === 'enemy');
+  cavalry.x = 3; cavalry.y = 5;
+  const plan = planEnemyTurn(battle.map, battle.units, cavalry, null, { bonds: battle.bonds });
+  assert.ok(plan.x === 1 && plan.y === 4, `cavalry marches to shut the vent (got ${plan.type} ${plan.x},${plan.y})`);
+  const intents = enemyIntents(battle.map, battle.units, { bonds: battle.bonds });
+  const cavIntent = intents.find((i) => i.unitId === cavalry.id);
+  assert.match(intentLabel(cavIntent), /shut the West Vent/, 'the sabotage is telegraphed');
+});
+
+test('phase flow raises the tide, lands the slam and carries both into snapshots', () => {
+  const battle = duel(8);
+  const before = battle.map.tideState.flooded.length;
+  endEnemyPhase(battle);
+  assert.equal(battle.turn, 2);
+  assert.ok(battle.map.tideState.flooded.length > before, 'the tide rose at the new turn');
+  assert.ok(battle.slam, 'the slam telegraphs on turn 2');
+  const snap = snapshotBattle(battle, 'tide check');
+  assert.ok(snap.tide && snap.tide.flooded.length === battle.map.tideState.flooded.length, 'snapshots carry the flood');
+  assert.ok(snap.slam && snap.slam.x === battle.slam.x, 'snapshots carry the telegraph');
+  const hero = battle.units.find((u) => u.side === 'player' && inSlamZone(battle.slam, u.x, u.y)) || battle.units.find((u) => u.side === 'player');
+  hero.x = battle.slam.x; hero.y = battle.slam.y;
+  const hp = hero.hp;
+  endPlayerPhase(battle);
+  assert.ok(hero.hp < hp, 'the slam landed as the enemy phase opened');
+  assert.equal(battle.slam, null, 'the telegraph is spent');
+  assert.ok(battle.stats.slamHits >= 1, 'slam hits are counted');
+  const summary = runSummary(battle);
+  assert.equal(typeof summary.tideSweeps, 'number');
+  assert.equal(typeof summary.ventsWorked, 'number');
+});
+
+test('AI-vs-AI in the Cinderfall Basin terminates with tide and slam live', () => {
+  const campaign = newCampaign(908, false);
+  const battle = startBattle(campaign, 8);
+  let result = null;
+  const runSide = (side) => {
+    for (const unit of battle.units.filter((u) => u.alive && u.side === side)) {
+      if (!unit.alive || battle.result) continue;
+      const plan = planEnemyTurn(battle.map, battle.units, unit, null, { bonds: battle.bonds });
+      if (plan.x !== undefined) { unit.x = plan.x; unit.y = plan.y; unit.movedTiles = (plan.path || []).length - 1; }
+      if (plan.type === 'attack') {
+        const target = battle.units.find((u) => u.id === plan.targetId);
+        if (target && target.alive) resolveCombat(battle.map, battle.units, battle.rng, unit, target, battle.bonds);
+      } else if (plan.type === 'heal') {
+        const target = battle.units.find((u) => u.id === plan.targetId);
+        if (target && target.alive) target.hp = Math.min(target.maxHp, target.hp + healAmount(unit));
+      }
+      unit.acted = true;
+      result = afterAction(battle, unit);
+      if (result) return;
+    }
+  };
+  for (let turn = 0; turn < 60 && !result; turn += 1) {
+    runSide('player');
+    if (result) break;
+    endPlayerPhase(battle);
+    result = battle.result;
+    if (result) break;
+    runSide('enemy');
+    if (result) break;
+    endEnemyPhase(battle);
+    result = battle.result;
+  }
+  assert.ok(result === 'victory' || result === 'defeat', `basin terminated with ${result} on turn ${battle.turn}`);
+  assert.ok(battle.map.tideState.advances >= 2, 'the tide advanced during the battle');
 });

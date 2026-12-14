@@ -1,14 +1,17 @@
 // Battle rules for Ember Banner: Dijkstra movement over terrain costs
 // and terrace climbs, attack ranges, the damage forecast the player
 // confirms against (weather, support, bonds, tier-2 skills, ballistae,
-// night fog-of-war, elevation and emberglass included, nothing hidden),
-// combat resolution with counters and follow-up strikes, terrain
-// destruction for siege walls and bridges, emberglass shattering, the
-// warlord's second wind, and XP/level growth with promotion readiness.
-// Pure functions over plain unit objects, so the node tests exercise
-// the exact code the browser runs.
+// night fog-of-war, elevation, emberglass, the Ember Tide and the
+// warlord's telegraphed Cinder Slam included, nothing hidden), combat
+// resolution with counters and follow-up strikes, terrain destruction
+// for siege walls and bridges, emberglass shattering, the living
+// Ember Tide that floods low ground one previewed step per turn and
+// sweeps the units it catches, brass vents that drain and redirect
+// it, the warlord's second wind, and XP/level growth with promotion
+// readiness. Pure functions over plain unit objects, so the node tests
+// exercise the exact code the browser runs.
 
-import { MAP_W, MAP_H, terrainAt, terrainChar, moveCost, WEATHER, breakableAt, setTerrainChar, BREAKABLE_KINDS, isBallistaTile, elevationAt, elevationMods, isFlierCls, emberglassAt, EMBERGLASS_DAMAGE } from './maps.js';
+import { MAP_W, MAP_H, terrainAt, terrainChar, moveCost, WEATHER, breakableAt, setTerrainChar, BREAKABLE_KINDS, isBallistaTile, elevationAt, elevationMods, isFlierCls, emberglassAt, EMBERGLASS_DAMAGE, tideStateOf, ventAt, isTideSource, floodedAt, TIDE_DAMAGE, TIDE_SWEEP_BONUS, SLAM_DAMAGE, SLAM_FLIER_DAMAGE } from './maps.js';
 import { classOf, weaponOf, triangleBonus, effectivenessBonus, isMagicWeapon, bondPartner, bondKey, bondRank, baseClassOf, isTier2, siegeBonus, TIER2_CRIT, PROMO_LEVEL } from './classes.js';
 import { rollPercent } from './rng.js';
 
@@ -299,6 +302,21 @@ export function forecast(map, attacker, defender, fromX = attacker.x, fromY = at
   if (glassAtk) emberglassNotes.push(`Emberglass shatters under you: -${EMBERGLASS_DAMAGE} HP, tile → rubble`);
   if (glassDef && glassDef.cracked) emberglassNotes.push(`Cracked emberglass shatters: foe -${EMBERGLASS_DAMAGE} HP`);
   else if (glassDef) emberglassNotes.push('Emberglass under foe cracks → shatters -5 HP');
+  // The Ember Tide and the Cinder Slam, priced in before you commit:
+  // standing where the tide floods next turn costs TIDE_DAMAGE and a
+  // sweep; standing in the slam zone costs SLAM_DAMAGE at the enemy
+  // phase. Fliers hover over the tide and take half the slam.
+  const preview = tidePreview(map);
+  const atkFloods = preview.some((t) => t.x === fromX && t.y === fromY);
+  const defFloods = preview.some((t) => t.x === defender.x && t.y === defender.y);
+  const slam = map.slamZone || null;
+  const atkSlam = inSlamZone(slam, fromX, fromY);
+  const defSlam = inSlamZone(slam, defender.x, defender.y);
+  const tideNotes = [];
+  if (atkFloods && !isFlierCls(attacker.cls)) tideNotes.push(`⚠ Ember Tide floods here next turn: -${TIDE_DAMAGE} HP + swept`);
+  if (defFloods && !isFlierCls(defender.cls)) tideNotes.push(`Ember Tide floods foe next turn: -${TIDE_DAMAGE} HP + swept`);
+  if (atkSlam) tideNotes.push(`⚠ Cinder Slam zone: -${isFlierCls(attacker.cls) ? SLAM_FLIER_DAMAGE : SLAM_DAMAGE} HP at enemy phase`);
+  if (defSlam && defender.cls !== 'boss') tideNotes.push(`Foe stands in the Cinder Slam zone: -${isFlierCls(defender.cls) ? SLAM_FLIER_DAMAGE : SLAM_DAMAGE} HP`);
   return {
     inRange,
     visible,
@@ -330,6 +348,17 @@ export function forecast(map, attacker, defender, fromX = attacker.x, fromY = at
       defenderShatters: Boolean(glassDef && glassDef.cracked),
     },
     emberglassNote: emberglassNotes.join(' · '),
+    tide: {
+      active: Boolean(tideStateOf(map)),
+      attackerFloods: atkFloods,
+      defenderFloods: defFloods,
+      attackerInSlam: atkSlam,
+      defenderInSlam: defSlam,
+      previewCount: preview.length,
+      damage: TIDE_DAMAGE,
+      slamDamage: SLAM_DAMAGE,
+    },
+    tideNote: tideNotes.join(' · '),
     bossPhase2: defender.cls === 'boss' && defender.phase2,
   };
 }
@@ -462,6 +491,214 @@ export function emberglassAfterCombat(map, units, attacker, defender) {
       if (glass.cracked) shatterEmberglass(map, units, defender.x, defender.y, events);
       else crackEmberglass(map, defender.x, defender.y, events);
     }
+  }
+  return events;
+}
+
+// ---- The Ember Tide -------------------------------------------------
+// A living flood of molten ember. Every turn it claims up to `rate`
+// new tiles: the low-ground (elevation 0) neighbours of its sources
+// and flooded tiles, southernmost first, skipping ground it cannot
+// take (walls, rivers, gates, forts, seize points, ballistae, vents,
+// high ground) and skipping any channel an open vent protects — so
+// opening a vent visibly redirects the flood to the other side. The
+// preview is computed by the same function the advance uses, so what
+// pulses on the board is exactly what floods at the next turn start.
+const TIDE_BLOCKED = new Set(['X', 'W', 'G', 'S', 'T', 'A', 'V', 'L']);
+
+export function tidePreview(map) {
+  const tide = tideStateOf(map);
+  if (!tide) return [];
+  // The tide rises north from its source row: it never spreads
+  // sideways along the row it springs from.
+  const sourceY = Math.min(...tide.sources.map((s) => s.y));
+  const wet = new Set();
+  for (const s of tide.sources) wet.add(key(s.x, s.y));
+  for (const f of tide.flooded) wet.add(key(f.x, f.y));
+  const candidates = [];
+  const seen = new Set();
+  for (const k of wet) {
+    const [wx, wy] = k.split(',').map(Number);
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const x = wx + dx;
+      const y = wy + dy;
+      if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) continue;
+      const ck = key(x, y);
+      if (wet.has(ck) || seen.has(ck)) continue;
+      seen.add(ck);
+      if (y >= sourceY) continue;
+      if (elevationAt(map, x, y) > 0) continue;
+      if (TIDE_BLOCKED.has(terrainChar(map, x, y))) continue;
+      if (breakableAt(map, x, y)) continue;
+      // An open vent bars its whole channel: the flood must go around.
+      if (tide.vents.some((v) => v.open && x >= v.zone.x0 && x <= v.zone.x1)) continue;
+      candidates.push({ x, y });
+    }
+  }
+  candidates.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+  return candidates.slice(0, tide.rate);
+}
+
+export function tidePreviewSet(map) {
+  return new Set(tidePreview(map).map((t) => key(t.x, t.y)));
+}
+
+export function inTidePreview(map, x, y) {
+  return tidePreview(map).some((t) => t.x === x && t.y === y);
+}
+
+// Where a swept unit lands: one tile away from the flow (the tide
+// rises from the south, so the sweep throws units north first), onto
+// passable, unoccupied, unflooded ground. Being thrown uphill is
+// allowed — the wave does not care about terrace steps.
+function sweepDestination(map, units, unit) {
+  const tries = [[0, -1], [-1, -1], [1, -1], [-1, 0], [1, 0], [0, 1]];
+  for (const [dx, dy] of tries) {
+    const x = unit.x + dx;
+    const y = unit.y + dy;
+    if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) continue;
+    const ch = terrainChar(map, x, y);
+    if (ch === 'X' || ch === 'W' || ch === 'L') continue;
+    if (isTideSource(map, x, y) || floodedAt(map, x, y)) continue;
+    if (unitAt(units, x, y)) continue;
+    return { x, y };
+  }
+  return null;
+}
+
+// Advance the tide one step: flood the previewed tiles (emberglass
+// under the flood is lost with the sheet), then sweep every grounded
+// unit caught standing on them. Returns events for the renderer/log:
+// tideFlood per tile, tideSweep per unit hurt. The warlord takes the
+// burn but is too rooted to be swept.
+export function advanceTide(map, units) {
+  const tide = tideStateOf(map);
+  if (!tide) return [];
+  const events = [];
+  const tiles = tidePreview(map);
+  tide.advances += 1;
+  for (const t of tiles) {
+    const orig = terrainChar(map, t.x, t.y);
+    const glass = emberglassAt(map, t.x, t.y);
+    if (glass) glass.shattered = true;
+    tide.flooded.push({ x: t.x, y: t.y, orig });
+    setTerrainChar(map, t.x, t.y, 'L');
+    events.push({ type: 'tideFlood', x: t.x, y: t.y, orig });
+  }
+  for (const t of tiles) {
+    const unit = unitAt(units, t.x, t.y);
+    if (!unit || !unit.alive || isFlierCls(unit.cls)) continue;
+    let dmg = TIDE_DAMAGE;
+    let sweptTo = null;
+    if (unit.cls !== 'boss') {
+      sweptTo = sweepDestination(map, units, unit);
+      if (sweptTo) { unit.x = sweptTo.x; unit.y = sweptTo.y; }
+      else dmg += TIDE_SWEEP_BONUS;
+    }
+    dmg = Math.min(dmg, unit.hp);
+    unit.hp = Math.max(0, unit.hp - dmg);
+    events.push({ type: 'tideSweep', x: t.x, y: t.y, to: unit.id, dmg, sweptTo, anchored: unit.cls === 'boss' });
+    if (unit.hp <= 0 && unit.alive) killUnit(unit, null, events);
+  }
+  return events;
+}
+
+// Work a brass vent: open vents drain their channel (flooded tiles
+// return to the ground they covered) and bar the tide from it while
+// open; shutting a vent lets the flood back in. Returns events, or an
+// empty list when the unit is not standing on a vent.
+export function toggleVent(map, units, unit) {
+  if (!unit || !unit.alive) return [];
+  const vent = ventAt(map, unit.x, unit.y);
+  if (!vent) return [];
+  const tide = tideStateOf(map);
+  vent.open = !vent.open;
+  const events = [{ type: 'vent', x: vent.x, y: vent.y, name: vent.name, open: vent.open, by: unit.id, drained: 0 }];
+  if (vent.open) {
+    const keep = [];
+    for (const f of tide.flooded) {
+      if (f.x >= vent.zone.x0 && f.x <= vent.zone.x1) {
+        setTerrainChar(map, f.x, f.y, f.orig);
+        events[0].drained += 1;
+        events.push({ type: 'tideDrain', x: f.x, y: f.y, orig: f.orig });
+      } else keep.push(f);
+    }
+    tide.flooded = keep;
+  }
+  return events;
+}
+
+// ---- The Cinder Slam -------------------------------------------------
+// Every second turn the warlord telegraphs a Cinder Slam: a 3×3 zone
+// centred on the densest cluster of heroes (ties break toward the
+// boss, then north-west). The zone is drawn all player phase and
+// named in every forecast; at the enemy phase it lands for
+// SLAM_DAMAGE (fliers take half) and throws grounded units one tile
+// outward. It burns the warlord's own troops too — baiting a foe into
+// the zone is a real tactic, and the AI knows to step out.
+export function slamTilesAt(cx, cy) {
+  const tiles = [];
+  for (let y = cy - 1; y <= cy + 1; y += 1) {
+    for (let x = cx - 1; x <= cx + 1; x += 1) {
+      if (x >= 0 && y >= 0 && x < MAP_W && y < MAP_H) tiles.push({ x, y });
+    }
+  }
+  return tiles;
+}
+
+export function computeSlam(map, units, turn) {
+  if (!map || !map.bossSlam) return null;
+  const boss = units.find((u) => u.alive && u.cls === 'boss');
+  if (!boss) return null;
+  if (turn < 2 || turn % 2 !== 0) return null;
+  const heroes = units.filter((u) => u.alive && u.side === 'player');
+  if (!heroes.length) return null;
+  let best = null;
+  for (const h of heroes) {
+    const tiles = slamTilesAt(h.x, h.y);
+    const count = heroes.filter((o) => tiles.some((t) => t.x === o.x && t.y === o.y)).length;
+    const dist = Math.abs(h.x - boss.x) + Math.abs(h.y - boss.y);
+    const score = count * 100 - dist;
+    if (!best || score > best.score || (score === best.score && (h.y < best.y || (h.y === best.y && h.x < best.x)))) {
+      best = { x: h.x, y: h.y, score, count };
+    }
+  }
+  return { x: best.x, y: best.y, tiles: slamTilesAt(best.x, best.y), damage: SLAM_DAMAGE, turn, bossId: boss.id };
+}
+
+export function inSlamZone(slam, x, y) {
+  return Boolean(slam && slam.tiles.some((t) => t.x === x && t.y === y));
+}
+
+export function resolveSlam(map, units, slam) {
+  if (!slam) return [];
+  const events = [{ type: 'slam', x: slam.x, y: slam.y, tiles: slam.tiles }];
+  const caught = units.filter((u) => u.alive && u.cls !== 'boss' && inSlamZone(slam, u.x, u.y));
+  for (const unit of caught) {
+    const flier = isFlierCls(unit.cls);
+    let dmg = flier ? SLAM_FLIER_DAMAGE : SLAM_DAMAGE;
+    let pushedTo = null;
+    if (!flier) {
+      const dx = Math.sign(unit.x - slam.x) || (unit.y === slam.y ? 1 : 0);
+      const dy = Math.sign(unit.y - slam.y);
+      const tries = [[dx, dy], [dx, 0], [0, dy], [-dx, -dy]];
+      for (const [tx, ty] of tries) {
+        if (tx === 0 && ty === 0) continue;
+        const x = unit.x + tx;
+        const y = unit.y + ty;
+        if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) continue;
+        const ch = terrainChar(map, x, y);
+        if (ch === 'X' || ch === 'W' || ch === 'L') continue;
+        if (unitAt(units, x, y)) continue;
+        pushedTo = { x, y };
+        break;
+      }
+      if (pushedTo) { unit.x = pushedTo.x; unit.y = pushedTo.y; }
+    }
+    dmg = Math.min(dmg, unit.hp);
+    unit.hp = Math.max(0, unit.hp - dmg);
+    events.push({ type: 'slamHit', x: slam.x, y: slam.y, to: unit.id, dmg, pushedTo });
+    if (unit.hp <= 0 && unit.alive) killUnit(unit, null, events);
   }
   return events;
 }
